@@ -895,6 +895,13 @@ namespace HS2_Studio_MCP
                 });
             }
 
+            if (loadedBase && fkOk)
+            {
+                NotifyLiveUi(0, -1, "scene_rig", actorKey, $"Initialized natural standing pose ({usedAnimName}) -> Pure FK");
+                FocusLiveCamera(actorKey, LiveCamFocusMode.FullBody, -1, "", null, 0.36f);
+                yield return WaitForLiveShowcaseGlide(0.38f);
+            }
+
             SpatialWorldService.InvalidateCache();
             onDone?.Invoke(new Dictionary<string, object>
             {
@@ -1297,5 +1304,1314 @@ namespace HS2_Studio_MCP
             return map;
         }
 
+
+        // ===================================================================== LIVE UI SHOWCASE, SMOOTH SLIDER GLIDE & AUTO-ZOOM COROUTINES (v0.5.3)
+
+        private const float DefaultLiveGlideSec = 0.34f;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void NotifyLiveUi(
+            int tab,
+            int subTab,
+            string sectionId,
+            int actorKey,
+            string statusMsg,
+            string openDrawer = null,
+            string expandItemId = null,
+            HandSide? limbSide = null,
+            HandSide? gripSide = null,
+            HandSide? softSide = null,
+            int? ikSteerLimbIdx = null,
+            string mood = null)
+        {
+            try
+            {
+                if (Plugin.Ecosystem == null || !Plugin.Ecosystem.HasPoseAliveStudio) return;
+                var win = PoseAliveStudio.Plugin.Window;
+                if (win == null || !win.LiveMcpFollow) return;
+                win.FocusLiveSection(tab, subTab, sectionId, actorKey, statusMsg, openDrawer, expandItemId, limbSide, gripSide, softSide, ikSteerLimbIdx, mood);
+            }
+            catch { }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void SyncAlignUi(float distCm, float heightCm, float sideCm, float yawDeg, bool autoMount, BodyAlignPreset? preset, int actorKey)
+        {
+            try
+            {
+                if (Plugin.Ecosystem == null || !Plugin.Ecosystem.HasPoseAliveStudio) return;
+                var win = PoseAliveStudio.Plugin.Window;
+                if (win == null || !win.LiveMcpFollow) return;
+                win.SyncAlignSlidersUi(distCm, heightCm, sideCm, yawDeg, autoMount, preset, actorKey);
+            }
+            catch { }
+        }
+
+        private static void FocusLiveCamera(
+            int actorKey,
+            LiveCamFocusMode mode,
+            int secondaryKey = -1,
+            string detailHint = "",
+            Vector3? explicitWorldPoint = null,
+            float glideDuration = 0.36f)
+        {
+            try
+            {
+                CameraCaptureService.FocusLiveCameraOnActor(actorKey, mode, secondaryKey, detailHint, explicitWorldPoint, glideDuration);
+            }
+            catch { }
+        }
+
+        private static System.Collections.IEnumerator WaitForLiveShowcaseGlide(float maxSec)
+        {
+            if (!CameraCaptureService.IsLiveUiFollowEnabled() && !CameraCaptureService.IsLiveAutoZoomEnabled())
+                yield break;
+
+            float elapsed = 0f;
+            float cap = Mathf.Clamp(maxSec, 0.08f, 0.85f);
+            while (elapsed < cap)
+            {
+                yield return null;
+                elapsed += Mathf.Min(Time.unscaledDeltaTime, 0.05f);
+                if (!CameraCaptureService.IsLiveCameraGliding && elapsed >= 0.14f)
+                    break;
+            }
+        }
+
+        // ---- Live Coroutine 1: SculptPose (with smooth live slider & bone glide + hidden drawers + full PoseAlive UI presets!) ----
+        public static System.Collections.IEnumerator SculptPoseCoroutine(
+            Dictionary<string, object> req,
+            Action<Dictionary<string, object>> onDone)
+        {
+            if (!EnsureAvailable(out var err)) { onDone?.Invoke(err); yield break; }
+
+            int actorKey = StudioReflect.GetInt(req, "actorKey", -1);
+            var actor = ResolveActor(actorKey, out string aErr);
+            if (actor == null)
+            {
+                onDone?.Invoke(new Dictionary<string, object> { { "ok", false }, { "error", aErr } });
+                yield break;
+            }
+
+            string preset = StudioReflect.GetString(req, "preset", "").Trim();
+            string presetLow = preset.ToLowerInvariant();
+            bool liveOn = CameraCaptureService.IsLiveUiFollowEnabled();
+            bool zoomOn = CameraCaptureService.IsLiveAutoZoomEnabled();
+
+            // 1) Special PoseAlive Studio UI-level presets (Full Reset, 3D Orient, Assist Modes, Extreme ROM, Symmetry)
+            if (TryHandleExtendedUiSculptPreset(actor, presetLow, liveOn, zoomOn, out var extRes, out float extGlideSec))
+            {
+                if (extGlideSec > 0.01f)
+                    yield return WaitForLiveShowcaseGlide(extGlideSec);
+                SpatialWorldService.InvalidateCache();
+                onDone?.Invoke(extRes);
+                yield break;
+            }
+
+            // 2) Check for special PoseAlive macro keys inside bones (__hip_shift, __split_spine, __ribcage, __ik_steer_*, __foot_roll_*, __soft_*)
+            if (req.TryGetValue("bones", out var rawBonesObj) && rawBonesObj is Dictionary<string, object> rawBoneDict &&
+                HasExtendedMacroKeys(rawBoneDict))
+            {
+                var macroRes = new Dictionary<string, object>();
+                yield return ExecuteExtendedMacroGlideCoroutine(actor, rawBoneDict, liveOn, zoomOn, r => macroRes = r);
+                onDone?.Invoke(macroRes);
+                yield break;
+            }
+
+            // 3) Reset Anchor
+            if (presetLow == "reset_anchor" || presetLow == "resetanchor")
+            {
+                NotifyLiveUi(1, 0, "sculpt_spine", actorKey, $"Resetting {actor.Name} to working sculpt anchor...");
+                FocusLiveCamera(actorKey, LiveCamFocusMode.FullBody, -1, "", null, 0.34f);
+                var resetRes = SculptPose(req);
+                if (liveOn || zoomOn)
+                    yield return WaitForLiveShowcaseGlide(0.32f);
+                onDone?.Invoke(resetRes);
+                yield break;
+            }
+
+            // 4) Standard FK Presets & Custom bone edits — glide BOTH bones AND PoseSculptor UI sliders smoothly!
+            var rig = PoseAliveStudio.Plugin.Rig;
+            bool fkOn = StudioReflect.GetMember<bool>(actor.Char.oiCharInfo, "enableFK", false);
+            if (!fkOn)
+                rig.EnablePureFk(actor, out _, preserveLivePose: true);
+
+            var cachedRig = rig.GetCachedRig(actor.ObjectKey, actor.Char);
+            if (cachedRig == null || cachedRig.FkByNorm == null || cachedRig.FkByNorm.Count == 0)
+            {
+                onDone?.Invoke(new Dictionary<string, object> { { "ok", false }, { "error", "Could not access FK bone rig for actor." } });
+                yield break;
+            }
+
+            bool relative = StudioReflect.GetBool(req, "relative", true);
+            var edits = BuildStandardSculptEdits(presetLow, req);
+
+            if (edits.Count == 0)
+            {
+                onDone?.Invoke(SculptPose(req));
+                yield break;
+            }
+
+            // Determine best PoseAlive Studio tab/sub-tab/drawer/side + auto-zoom camera focus from edited bones
+            ClassifySculptFocus(presetLow, edits, out int uiSubTab, out string uiSection, out string uiDrawer, out HandSide? uiSide, out LiveCamFocusMode camMode, out string camHint);
+            NotifyLiveUi(1, uiSubTab, uiSection, actorKey,
+                $"Sculpting {actor.Name}: {(string.IsNullOrEmpty(preset) ? string.Join(", ", edits.Keys.Take(3)) : preset)}",
+                openDrawer: uiDrawer,
+                limbSide: uiSubTab == 1 ? uiSide : null,
+                gripSide: uiSubTab == 2 ? uiSide : null,
+                softSide: uiSubTab == 4 ? uiSide : null);
+            FocusLiveCamera(actorKey, camMode, -1, camHint, null, 0.36f);
+
+            bool isHybrid = actor.IkEnabled && !actor.BodyFkEnabled;
+            PinnedLimbMask pinnedMask = isHybrid ? rig.GetActorPinnedMask(actor.ObjectKey) : PinnedLimbMask.None;
+
+            var startQuats = new Dictionary<string, Quaternion>(StringComparer.OrdinalIgnoreCase);
+            var targetQuats = new Dictionary<string, Quaternion>(StringComparer.OrdinalIgnoreCase);
+            var boneHandles = new Dictionary<string, LiveFkBoneHandle>(StringComparer.OrdinalIgnoreCase);
+            var applied = new List<object>();
+            var missed = new List<object>();
+
+            foreach (var kv in edits)
+            {
+                if (cachedRig.FkByNorm.TryGetValue(kv.Key, out var bh) && bh?.GuideObject?.changeAmount != null)
+                {
+                    bool readLive = isHybrid && bh.Transform != null &&
+                        (RigController.IsHybridPostIkBodyBone(bh.NormalizedName) || RigController.IsPelvisRootBone(bh.NormalizedName));
+                    Quaternion curQ = readLive
+                        ? bh.Transform.localRotation
+                        : Quaternion.Euler(bh.GuideObject.changeAmount.rot);
+                    Quaternion nextQ = relative ? (curQ * Quaternion.Euler(kv.Value)) : Quaternion.Euler(kv.Value);
+
+                    startQuats[bh.NormalizedName] = curQ;
+                    targetQuats[bh.NormalizedName] = nextQ;
+                    boneHandles[bh.NormalizedName] = bh;
+                    applied.Add(kv.Key);
+                }
+                else
+                {
+                    missed.Add(kv.Key);
+                }
+            }
+
+            // Snapshot & compute target UI macro sliders so you watch the real PoseAlive sliders glide in sync!
+            var macros = PoseAliveStudio.Plugin.Sculptor.GetMacros(actor.ObjectKey);
+            var startMacros = CaptureMacroUiSnapshot(macros);
+            var targetMacros = CaptureMacroUiSnapshot(macros);
+            ProjectBoneEditsIntoMacroSnapshot(targetMacros, edits, relative);
+
+            float glideDur = (liveOn || zoomOn) ? DefaultLiveGlideSec : 0f;
+            float elapsed = 0f;
+            int stepGuard = 0;
+
+            while (true)
+            {
+                float rawT = glideDur > 0.001f ? Mathf.Clamp01(elapsed / glideDur) : 1f;
+                float u = rawT * rawT * (3f - 2f * rawT);
+
+                var stepQuats = new Dictionary<string, Quaternion>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in boneHandles)
+                {
+                    Quaternion q = Quaternion.Slerp(startQuats[kv.Key], targetQuats[kv.Key], u);
+                    kv.Value.GuideObject.changeAmount.rot = q.eulerAngles;
+                    if (kv.Value.Transform != null)
+                        kv.Value.Transform.localRotation = q;
+                    stepQuats[kv.Key] = q;
+                }
+
+                ApplyInterpolatedMacroUiSnapshot(macros, startMacros, targetMacros, u);
+
+                if (isHybrid && applied.Count > 0)
+                    CommitHybridOverridesFromEdited(rig, actor, cachedRig, pinnedMask, stepQuats);
+
+                if (rawT >= 1f || ++stepGuard > 60)
+                    break;
+
+                yield return null;
+                elapsed += Mathf.Min(Time.unscaledDeltaTime, 0.05f);
+            }
+
+            if (PoseAliveStudio.Plugin.Life != null && PoseAliveStudio.Plugin.Life.MasterEnabled &&
+                !(PoseAliveStudio.Plugin.Motion != null && PoseAliveStudio.Plugin.Motion.IsPlaying))
+            {
+                PoseAliveStudio.Plugin.Life.RefreshAnchorForActor(actor);
+            }
+
+            ActorArbitrator.ClaimBodyForPoseAlive(actorKey, claimFace: false, $"sculpt_pose:{(string.IsNullOrEmpty(preset) ? "custom" : preset)}");
+            SpatialWorldService.InvalidateCache();
+
+            onDone?.Invoke(new Dictionary<string, object>
+            {
+                { "ok", applied.Count > 0 },
+                { "actorKey", actorKey },
+                { "preset", preset },
+                { "relative", relative },
+                { "appliedCount", applied.Count },
+                { "appliedBones", applied },
+                { "missedBones", missed },
+                { "liveUiSection", uiSection },
+                { "cameraFocus", camMode.ToString() },
+                { "axisGuide", "ArmUp00_L:[X=twist,Y=+fwd,Z=-raise] ArmUp00_R:[X=twist,Y=-fwd,Z=+raise] ArmLow01_L/R:[X=+/-roll,Y=+/-bend,Z=0] Spine/Neck/Head:[X=pitch,Y=yaw,Z=roll]" }
+            });
+        }
+
+        // ---- Live Coroutine 2: Hand Grips (smooth 8-slider finger curl glide + tight hand auto-zoom!) ----
+        public static System.Collections.IEnumerator SetHandGripCoroutine(
+            Dictionary<string, object> req,
+            Action<Dictionary<string, object>> onDone)
+        {
+            if (!EnsureAvailable(out var err)) { onDone?.Invoke(err); yield break; }
+
+            int actorKey = StudioReflect.GetInt(req, "actorKey", -1);
+            var actor = ResolveActor(actorKey, out string aErr);
+            if (actor == null) { onDone?.Invoke(new Dictionary<string, object> { { "ok", false }, { "error", aErr } }); yield break; }
+
+            string sideStr = StudioReflect.GetString(req, "side", "Both").Trim();
+            string gripStr = StudioReflect.GetString(req, "grip", "Relaxed").Trim();
+            if (!Enum.TryParse<HandSide>(sideStr, true, out var side)) side = HandSide.Both;
+            if (!Enum.TryParse<HandGripPreset>(gripStr, true, out var grip))
+            {
+                onDone?.Invoke(new Dictionary<string, object> { { "ok", false }, { "error", $"Unknown HandGripPreset '{gripStr}'. Valid: {string.Join(", ", Enum.GetNames(typeof(HandGripPreset)))}" } });
+                yield break;
+            }
+
+            bool liveOn = CameraCaptureService.IsLiveUiFollowEnabled();
+            bool zoomOn = CameraCaptureService.IsLiveAutoZoomEnabled();
+
+            NotifyLiveUi(1, 2, "sculpt_fingers", actorKey, $"Hand Grip ({side}): {grip}", gripSide: side);
+            FocusLiveCamera(actorKey, LiveCamFocusMode.HandDetail, -1, side.ToString().ToLowerInvariant(), null, 0.36f);
+
+            var sculptor = PoseAliveStudio.Plugin.Sculptor;
+            var m = sculptor.GetMacros(actor.ObjectKey);
+            var startL = new HandFingerState(); startL.CopyFrom(m.LeftHand);
+            var startR = new HandFingerState(); startR.CopyFrom(m.RightHand);
+
+            // Compute exact target hand state using PoseSculptor's native preset builder
+            ActorArbitrator.ClaimBodyForPoseAlive(actorKey, claimFace: false, $"hand_grip:{grip}");
+            sculptor.ApplyHandGrip(actor, side, grip, out string finalStatus);
+            var targetL = new HandFingerState(); targetL.CopyFrom(m.LeftHand);
+            var targetR = new HandFingerState(); targetR.CopyFrom(m.RightHand);
+
+            if (liveOn || zoomOn)
+            {
+                float dur = 0.32f;
+                float elapsed = 0f;
+                int guard = 0;
+                while (elapsed < dur && ++guard <= 50)
+                {
+                    float t = Mathf.Clamp01(elapsed / dur);
+                    float u = t * t * (3f - 2f * t);
+                    if (side == HandSide.Both || side == HandSide.Left) LerpHandState(m.LeftHand, startL, targetL, u);
+                    if (side == HandSide.Both || side == HandSide.Right) LerpHandState(m.RightHand, startR, targetR, u);
+                    sculptor.ApplyFingerState(actor, side, out _);
+                    yield return null;
+                    elapsed += Mathf.Min(Time.unscaledDeltaTime, 0.05f);
+                }
+                if (side == HandSide.Both || side == HandSide.Left) m.LeftHand.CopyFrom(targetL);
+                if (side == HandSide.Both || side == HandSide.Right) m.RightHand.CopyFrom(targetR);
+                sculptor.ApplyFingerState(actor, side, out _);
+            }
+
+            onDone?.Invoke(new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "actorKey", actorKey },
+                { "side", side.ToString() },
+                { "grip", grip.ToString() },
+                { "status", finalStatus }
+            });
+        }
+
+        // ---- Live Coroutine 3: Face Presets (smooth expression & eye-gaze slider glide + tight face auto-zoom!) ----
+        public static System.Collections.IEnumerator SetFacePresetCoroutine(
+            Dictionary<string, object> req,
+            Action<Dictionary<string, object>> onDone)
+        {
+            if (!EnsureAvailable(out var err)) { onDone?.Invoke(err); yield break; }
+
+            int actorKey = StudioReflect.GetInt(req, "actorKey", -1);
+            var actor = ResolveActor(actorKey, out string aErr);
+            if (actor == null) { onDone?.Invoke(new Dictionary<string, object> { { "ok", false }, { "error", aErr } }); yield break; }
+
+            string presetStr = StudioReflect.GetString(req, "preset", "SoftSmile").Trim();
+            if (!Enum.TryParse<FaceExpressionPreset>(presetStr, true, out var preset))
+            {
+                onDone?.Invoke(new Dictionary<string, object> { { "ok", false }, { "error", $"Unknown FaceExpressionPreset '{presetStr}'. Valid: {string.Join(", ", Enum.GetNames(typeof(FaceExpressionPreset)))}" } });
+                yield break;
+            }
+
+            bool liveOn = CameraCaptureService.IsLiveUiFollowEnabled();
+            bool zoomOn = CameraCaptureService.IsLiveAutoZoomEnabled();
+            string faceSection = (preset == FaceExpressionPreset.GlanceUp || preset == FaceExpressionPreset.ShyBlush)
+                ? "sculpt_eye_gaze"
+                : "sculpt_face_sliders";
+
+            NotifyLiveUi(1, 3, faceSection, actorKey, $"Face Expression: {preset}");
+            FocusLiveCamera(actorKey, LiveCamFocusMode.FaceDetail, -1, "", null, 0.36f);
+
+            var sculptor = PoseAliveStudio.Plugin.Sculptor;
+            var startFace = sculptor.GetFaceState(actor, refreshFromStudio: false).Clone();
+
+            ActorArbitrator.ClaimBodyForPoseAlive(actorKey, claimFace: true, $"face_preset:{preset}");
+            sculptor.ApplyFacePreset(actor, preset, out string finalStatus);
+            var targetFace = sculptor.GetFaceState(actor, refreshFromStudio: false).Clone();
+
+            if (liveOn || zoomOn)
+            {
+                var liveFace = sculptor.GetFaceState(actor, refreshFromStudio: false);
+                float dur = 0.32f;
+                float elapsed = 0f;
+                int guard = 0;
+                while (elapsed < dur && ++guard <= 50)
+                {
+                    float t = Mathf.Clamp01(elapsed / dur);
+                    float u = t * t * (3f - 2f * t);
+                    liveFace.EyesOpen = Mathf.Lerp(startFace.EyesOpen, targetFace.EyesOpen, u);
+                    liveFace.MouthOpen = Mathf.Lerp(startFace.MouthOpen, targetFace.MouthOpen, u);
+                    liveFace.Blush = Mathf.Lerp(startFace.Blush, targetFace.Blush, u);
+                    liveFace.Tears = Mathf.Lerp(startFace.Tears, targetFace.Tears, u);
+                    if (targetFace.ManualEyeAngles)
+                    {
+                        liveFace.EyeLookYaw = Mathf.Lerp(startFace.EyeLookYaw, targetFace.EyeLookYaw, u);
+                        liveFace.EyeLookPitch = Mathf.Lerp(startFace.EyeLookPitch, targetFace.EyeLookPitch, u);
+                    }
+                    sculptor.ApplyFaceLive(actor, applyDiscretePatterns: false);
+                    yield return null;
+                    elapsed += Mathf.Min(Time.unscaledDeltaTime, 0.05f);
+                }
+                sculptor.ApplyFacePreset(actor, preset, out finalStatus);
+            }
+
+            onDone?.Invoke(new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "actorKey", actorKey },
+                { "preset", preset.ToString() },
+                { "status", finalStatus }
+            });
+        }
+
+        // ---- Live Coroutine 4: AlignActors ----
+        public static System.Collections.IEnumerator AlignActorsCoroutine(
+            Dictionary<string, object> req,
+            Action<Dictionary<string, object>> onDone)
+        {
+            int srcKey = StudioReflect.GetInt(req, "sourceActorKey", -1);
+            int tgtKey = StudioReflect.GetInt(req, "targetKey", -1);
+            string presetStr = StudioReflect.GetString(req, "preset", "FaceToFaceTalk").Trim();
+            float distCm = StudioReflect.GetFloat(req, "distanceOffsetCm", 0f);
+            float heightCm = StudioReflect.GetFloat(req, "heightOffsetCm", 0f);
+            float sideCm = StudioReflect.GetFloat(req, "sideOffsetCm", 0f);
+            float extraYaw = StudioReflect.GetFloat(req, "extraYawDeg", 0f);
+            bool createMount = StudioReflect.GetBool(req, "createFollowMount", false);
+
+            BodyAlignPreset parsedPreset;
+            bool hasPreset = Enum.TryParse<BodyAlignPreset>(presetStr, true, out parsedPreset);
+
+            SyncAlignUi(distCm, heightCm, sideCm, extraYaw, createMount, hasPreset ? (BodyAlignPreset?)parsedPreset : null, srcKey);
+            NotifyLiveUi(2, 1, "pins_align", srcKey, $"Aligning Actor #{srcKey} ({presetStr})");
+
+            var res = AlignActors(req);
+            if (StudioReflect.GetBool(res, "ok", false))
+            {
+                var mounts = PoseAliveStudio.Plugin.MountEngine;
+                string mId = (createMount && mounts != null && mounts.Mounts.Count > 0) ? mounts.Mounts[mounts.Mounts.Count - 1].MountId : null;
+                if (!string.IsNullOrEmpty(mId))
+                    NotifyLiveUi(2, 1, "pins_align", srcKey, StudioReflect.GetString(res, "status", ""), expandItemId: mId);
+
+                LiveCamFocusMode camMode = (hasPreset && parsedPreset == BodyAlignPreset.SnapOntoProp)
+                    ? LiveCamFocusMode.PropFull
+                    : LiveCamFocusMode.FullBody;
+                FocusLiveCamera(srcKey, camMode, tgtKey, "", null, 0.38f);
+                yield return WaitForLiveShowcaseGlide(0.38f);
+            }
+
+            onDone?.Invoke(res);
+        }
+
+        // ---- Live Coroutine 5: ManageMount ----
+        public static System.Collections.IEnumerator ManageMountCoroutine(
+            Dictionary<string, object> req,
+            Action<Dictionary<string, object>> onDone)
+        {
+            int srcKey = StudioReflect.GetInt(req, "sourceActorKey", -1);
+            int tgtKey = StudioReflect.GetInt(req, "targetKey", -1);
+            string tgtType = StudioReflect.GetString(req, "targetType", "ActorBone").Trim();
+
+            var res = ManageMount(req);
+            var mounts = PoseAliveStudio.Plugin.MountEngine;
+            string mId = (mounts != null && mounts.Mounts.Count > 0) ? mounts.Mounts[mounts.Mounts.Count - 1].MountId : null;
+            NotifyLiveUi(2, 1, "pins_mount_list", srcKey, StudioReflect.GetString(res, "status", "Updated body mount"), expandItemId: mId);
+
+            if (StudioReflect.GetBool(res, "ok", false) && srcKey >= 0)
+            {
+                LiveCamFocusMode camMode = tgtType.IndexOf("prop", StringComparison.OrdinalIgnoreCase) >= 0
+                    ? LiveCamFocusMode.PropFull
+                    : LiveCamFocusMode.FullBody;
+                FocusLiveCamera(srcKey, camMode, tgtKey, "", null, 0.36f);
+                yield return WaitForLiveShowcaseGlide(0.36f);
+            }
+
+            onDone?.Invoke(res);
+        }
+
+        // ---- Live Coroutine 6: SetHeadAim ----
+        public static System.Collections.IEnumerator SetHeadAimCoroutine(
+            Dictionary<string, object> req,
+            Action<Dictionary<string, object>> onDone)
+        {
+            int actorKey = StudioReflect.GetInt(req, "actorKey", -1);
+            int tgtKey = StudioReflect.GetInt(req, "targetKey", -1);
+            string mode = StudioReflect.GetString(req, "mode", "aim").Trim().ToLowerInvariant();
+
+            var res = SetHeadAim(req);
+            var mounts = PoseAliveStudio.Plugin.MountEngine;
+            string aId = (mounts != null && mounts.HeadAims.Count > 0) ? mounts.HeadAims[mounts.HeadAims.Count - 1].AimId : null;
+            NotifyLiveUi(2, 2, "pins_aim_list", actorKey, StudioReflect.GetString(res, "status", "Updated Head Aim-At"), expandItemId: aId);
+
+            if (StudioReflect.GetBool(res, "ok", false))
+            {
+                if (mode == "mutual")
+                    FocusLiveCamera(actorKey, LiveCamFocusMode.FullBody, tgtKey, "", null, 0.36f);
+                else if (mode != "clear_all" && mode != "clear_actor" && actorKey >= 0)
+                    FocusLiveCamera(actorKey, LiveCamFocusMode.FaceDetail, -1, "", null, 0.36f);
+                yield return WaitForLiveShowcaseGlide(0.36f);
+            }
+
+            onDone?.Invoke(res);
+        }
+
+        // ---- Live Coroutine 7: PinFeetOrManagePins ----
+        public static System.Collections.IEnumerator PinFeetOrManagePinsCoroutine(
+            Dictionary<string, object> req,
+            Action<Dictionary<string, object>> onDone)
+        {
+            int actorKey = StudioReflect.GetInt(req, "actorKey", -1);
+            string action = StudioReflect.GetString(req, "action", "pin_feet").Trim().ToLowerInvariant();
+
+            var res = PinFeetOrManagePins(req);
+            var pins = PoseAliveStudio.Plugin.PinSolver;
+            string pId = (pins != null && pins.Pins.Count > 0) ? pins.Pins[pins.Pins.Count - 1].PinId : null;
+            NotifyLiveUi(2, 0, "pins_active_list", actorKey, StudioReflect.GetString(res, "status", "Updated foot pins"), expandItemId: pId);
+
+            if (StudioReflect.GetBool(res, "ok", false) && actorKey >= 0)
+            {
+                LiveCamFocusMode camMode = action == "pin_feet" ? LiveCamFocusMode.FeetDetail : LiveCamFocusMode.FullBody;
+                FocusLiveCamera(actorKey, camMode, -1, "both", null, 0.36f);
+                yield return WaitForLiveShowcaseGlide(0.36f);
+            }
+
+            onDone?.Invoke(res);
+        }
+
+        // ---- Live Coroutine 8: PinLimb (zooms tightly onto the exact surface contact & finger auto-wrap!) ----
+        public static System.Collections.IEnumerator PinLimbCoroutine(
+            Dictionary<string, object> req,
+            Action<Dictionary<string, object>> onDone)
+        {
+            int actorKey = StudioReflect.GetInt(req, "actorKey", -1);
+            int tgtKey = StudioReflect.GetInt(req, "targetKey", -1);
+            string limb = StudioReflect.GetString(req, "limb", "Right Hand").Trim();
+
+            var res = PinLimb(req);
+            var pins = PoseAliveStudio.Plugin.PinSolver;
+            string pId = (pins != null && pins.Pins.Count > 0) ? pins.Pins[pins.Pins.Count - 1].PinId : null;
+            NotifyLiveUi(2, 0, "pins_active_list", actorKey, StudioReflect.GetString(res, "status", $"Pinned {limb}"), expandItemId: pId);
+
+            if (StudioReflect.GetBool(res, "ok", false) && actorKey >= 0)
+            {
+                // Let FinalIK + FingerAutoWrap settle 2 frames before aiming close-up camera at the exact contact point
+                yield return null;
+                yield return null;
+
+                Vector3? contactPt = null;
+                var actor = ResolveActor(actorKey, out _);
+                if (actor != null)
+                {
+                    var ef = PoseAliveStudio.Plugin.Rig.GetIkEffectorByFriendly(actor.Char, limb);
+                    if (ef != null && ef.TransformTarget != null)
+                        contactPt = ef.TransformTarget.position;
+                }
+                FocusLiveCamera(actorKey, LiveCamFocusMode.ContactPoint, tgtKey, limb.ToLowerInvariant(), contactPt, 0.38f);
+                yield return WaitForLiveShowcaseGlide(0.38f);
+            }
+
+            onDone?.Invoke(res);
+        }
+
+        // ---- Live Coroutine 9: SetProceduralLife ----
+        public static System.Collections.IEnumerator SetProceduralLifeCoroutine(
+            Dictionary<string, object> req,
+            Action<Dictionary<string, object>> onDone)
+        {
+            string mood = StudioReflect.GetString(req, "mood", "Calm").Trim();
+            bool revive = StudioReflect.GetBool(req, "reviveStaticScene", false);
+
+            var res = SetProceduralLife(req);
+            int tab = revive ? 0 : 3;
+            string sec = revive ? "scene_revival" : "anim_life";
+            NotifyLiveUi(tab, -1, sec, -1, StudioReflect.GetString(res, "status", $"Procedural Life ({mood})"), mood: mood);
+
+            if (StudioReflect.GetBool(res, "ok", false))
+            {
+                FocusLiveCamera(-1, LiveCamFocusMode.FullBody, -1, "", null, 0.36f);
+                yield return WaitForLiveShowcaseGlide(0.34f);
+            }
+
+            onDone?.Invoke(res);
+        }
+
+        // ---- Live Coroutine 10: ControlKeyPoses ----
+        public static System.Collections.IEnumerator ControlKeyPosesCoroutine(
+            Dictionary<string, object> req,
+            Action<Dictionary<string, object>> onDone)
+        {
+            string cmd = StudioReflect.GetString(req, "command", "status").Trim().ToLowerInvariant();
+            var res = ControlKeyPoses(req);
+
+            string sec = (cmd == "bake_timeline" || cmd == "clear_timeline" || cmd == "resume_solvers")
+                ? "anim_timeline"
+                : "anim_keyposes";
+            NotifyLiveUi(3, -1, sec, -1, StudioReflect.GetString(res, "status", $"KeyPoses: {cmd}"));
+
+            if (cmd == "capture" || cmd == "preview" || cmd == "scrub" || cmd == "play")
+            {
+                FocusLiveCamera(-1, LiveCamFocusMode.FullBody, -1, "", null, 0.30f);
+                yield return WaitForLiveShowcaseGlide(0.22f);
+            }
+
+            onDone?.Invoke(res);
+        }
+
+        // ---- Live Coroutine 11 & 12: PoseBridge Import & Control ----
+        public static System.Collections.IEnumerator ImportPoseBridgeCoroutine(
+            Dictionary<string, object> req,
+            Action<Dictionary<string, object>> onDone)
+        {
+            int actorKey = StudioReflect.GetInt(req, "actorKey", -1);
+            var res = ImportPoseBridge(req);
+
+            bool isMulti = StudioReflect.GetBool(res, "isMultiActor", false);
+            string sec = isMulti ? "lib_posebridge_roles" : "lib_posebridge_controls";
+            NotifyLiveUi(4, 2, sec, actorKey, StudioReflect.GetString(res, "status", "Imported PoseBridge clip"));
+
+            if (StudioReflect.GetBool(res, "ok", false))
+            {
+                FocusLiveCamera(actorKey, LiveCamFocusMode.FullBody, -1, "", null, 0.36f);
+                yield return WaitForLiveShowcaseGlide(0.34f);
+            }
+
+            onDone?.Invoke(res);
+        }
+
+        public static System.Collections.IEnumerator ControlPoseBridgeCoroutine(
+            Dictionary<string, object> req,
+            Action<Dictionary<string, object>> onDone)
+        {
+            int actorKey = StudioReflect.GetInt(req, "actorKey", -1);
+            var res = ControlPoseBridge(req);
+            NotifyLiveUi(4, 2, "lib_posebridge_controls", actorKey, StudioReflect.GetString(res, "status", "PoseBridge control"));
+
+            if (StudioReflect.GetBool(res, "ok", false))
+                yield return WaitForLiveShowcaseGlide(0.18f);
+
+            onDone?.Invoke(res);
+        }
+
+        // ===================================================================== LIVE SCULPT MACRO & EXTENDED UI PRESET HELPERS
+
+        private sealed class MacroUiSnapshot
+        {
+            public float SpineArch, SpineSide, TorsoTwist, LowerBackArch, UpperChestArch, UpperChestSide, UpperChestTwist;
+            public float PelvisTilt, PelvisSway, PelvisTwist, NeckPitch, NeckYaw, NeckRoll, HeadPitch, HeadYaw, HeadRoll;
+            public float HipShiftX, HipShiftY, HipShiftZ, RibcageShiftX, RibcageShiftZ;
+            public LimbSideState Left = new LimbSideState();
+            public LimbSideState Right = new LimbSideState();
+            public SoftBodySideState SoftLeft = new SoftBodySideState();
+            public SoftBodySideState SoftRight = new SoftBodySideState();
+        }
+
+        private static MacroUiSnapshot CaptureMacroUiSnapshot(SculptMacroState m)
+        {
+            var s = new MacroUiSnapshot
+            {
+                SpineArch = m.SpineArch, SpineSide = m.SpineSide, TorsoTwist = m.TorsoTwist,
+                LowerBackArch = m.LowerBackArch, UpperChestArch = m.UpperChestArch,
+                UpperChestSide = m.UpperChestSide, UpperChestTwist = m.UpperChestTwist,
+                PelvisTilt = m.PelvisTilt, PelvisSway = m.PelvisSway, PelvisTwist = m.PelvisTwist,
+                NeckPitch = m.NeckPitch, NeckYaw = m.NeckYaw, NeckRoll = m.NeckRoll,
+                HeadPitch = m.HeadPitch, HeadYaw = m.HeadYaw, HeadRoll = m.HeadRoll,
+                HipShiftX = m.HipShiftX, HipShiftY = m.HipShiftY, HipShiftZ = m.HipShiftZ,
+                RibcageShiftX = m.RibcageShiftX, RibcageShiftZ = m.RibcageShiftZ
+            };
+            s.Left.CopyFrom(m.Left);
+            s.Right.CopyFrom(m.Right);
+            s.SoftLeft.ChestLift = m.SoftLeft.ChestLift; s.SoftLeft.ChestSquish = m.SoftLeft.ChestSquish;
+            s.SoftLeft.ChestRoll = m.SoftLeft.ChestRoll; s.SoftLeft.GluteShift = m.SoftLeft.GluteShift;
+            s.SoftRight.ChestLift = m.SoftRight.ChestLift; s.SoftRight.ChestSquish = m.SoftRight.ChestSquish;
+            s.SoftRight.ChestRoll = m.SoftRight.ChestRoll; s.SoftRight.GluteShift = m.SoftRight.GluteShift;
+            return s;
+        }
+
+        private static void ApplyInterpolatedMacroUiSnapshot(SculptMacroState m, MacroUiSnapshot a, MacroUiSnapshot b, float u)
+        {
+            m.SpineArch = Mathf.Lerp(a.SpineArch, b.SpineArch, u);
+            m.SpineSide = Mathf.Lerp(a.SpineSide, b.SpineSide, u);
+            m.TorsoTwist = Mathf.Lerp(a.TorsoTwist, b.TorsoTwist, u);
+            m.LowerBackArch = Mathf.Lerp(a.LowerBackArch, b.LowerBackArch, u);
+            m.UpperChestArch = Mathf.Lerp(a.UpperChestArch, b.UpperChestArch, u);
+            m.UpperChestSide = Mathf.Lerp(a.UpperChestSide, b.UpperChestSide, u);
+            m.UpperChestTwist = Mathf.Lerp(a.UpperChestTwist, b.UpperChestTwist, u);
+            m.PelvisTilt = Mathf.Lerp(a.PelvisTilt, b.PelvisTilt, u);
+            m.PelvisSway = Mathf.Lerp(a.PelvisSway, b.PelvisSway, u);
+            m.PelvisTwist = Mathf.Lerp(a.PelvisTwist, b.PelvisTwist, u);
+            m.NeckPitch = Mathf.Lerp(a.NeckPitch, b.NeckPitch, u);
+            m.NeckYaw = Mathf.Lerp(a.NeckYaw, b.NeckYaw, u);
+            m.NeckRoll = Mathf.Lerp(a.NeckRoll, b.NeckRoll, u);
+            m.HeadPitch = Mathf.Lerp(a.HeadPitch, b.HeadPitch, u);
+            m.HeadYaw = Mathf.Lerp(a.HeadYaw, b.HeadYaw, u);
+            m.HeadRoll = Mathf.Lerp(a.HeadRoll, b.HeadRoll, u);
+            m.HipShiftX = Mathf.Lerp(a.HipShiftX, b.HipShiftX, u);
+            m.HipShiftY = Mathf.Lerp(a.HipShiftY, b.HipShiftY, u);
+            m.HipShiftZ = Mathf.Lerp(a.HipShiftZ, b.HipShiftZ, u);
+            m.RibcageShiftX = Mathf.Lerp(a.RibcageShiftX, b.RibcageShiftX, u);
+            m.RibcageShiftZ = Mathf.Lerp(a.RibcageShiftZ, b.RibcageShiftZ, u);
+
+            LerpLimbState(m.Left, a.Left, b.Left, u);
+            LerpLimbState(m.Right, a.Right, b.Right, u);
+
+            m.SoftLeft.ChestLift = Mathf.Lerp(a.SoftLeft.ChestLift, b.SoftLeft.ChestLift, u);
+            m.SoftLeft.ChestSquish = Mathf.Lerp(a.SoftLeft.ChestSquish, b.SoftLeft.ChestSquish, u);
+            m.SoftLeft.ChestRoll = Mathf.Lerp(a.SoftLeft.ChestRoll, b.SoftLeft.ChestRoll, u);
+            m.SoftLeft.GluteShift = Mathf.Lerp(a.SoftLeft.GluteShift, b.SoftLeft.GluteShift, u);
+            m.SoftRight.ChestLift = Mathf.Lerp(a.SoftRight.ChestLift, b.SoftRight.ChestLift, u);
+            m.SoftRight.ChestSquish = Mathf.Lerp(a.SoftRight.ChestSquish, b.SoftRight.ChestSquish, u);
+            m.SoftRight.ChestRoll = Mathf.Lerp(a.SoftRight.ChestRoll, b.SoftRight.ChestRoll, u);
+            m.SoftRight.GluteShift = Mathf.Lerp(a.SoftRight.GluteShift, b.SoftRight.GluteShift, u);
+        }
+
+        private static void LerpLimbState(LimbSideState dst, LimbSideState a, LimbSideState b, float u)
+        {
+            dst.ShoulderShrug = Mathf.Lerp(a.ShoulderShrug, b.ShoulderShrug, u);
+            dst.ShoulderForward = Mathf.Lerp(a.ShoulderForward, b.ShoulderForward, u);
+            dst.ArmRaise = Mathf.Lerp(a.ArmRaise, b.ArmRaise, u);
+            dst.ArmForward = Mathf.Lerp(a.ArmForward, b.ArmForward, u);
+            dst.ArmTwist = Mathf.Lerp(a.ArmTwist, b.ArmTwist, u);
+            dst.ElbowBend = Mathf.Lerp(a.ElbowBend, b.ElbowBend, u);
+            dst.ForearmTwist = Mathf.Lerp(a.ForearmTwist, b.ForearmTwist, u);
+            dst.WristPitch = Mathf.Lerp(a.WristPitch, b.WristPitch, u);
+            dst.WristYaw = Mathf.Lerp(a.WristYaw, b.WristYaw, u);
+            dst.WristRoll = Mathf.Lerp(a.WristRoll, b.WristRoll, u);
+            dst.ThighRaise = Mathf.Lerp(a.ThighRaise, b.ThighRaise, u);
+            dst.LegSpread = Mathf.Lerp(a.LegSpread, b.LegSpread, u);
+            dst.ThighTwist = Mathf.Lerp(a.ThighTwist, b.ThighTwist, u);
+            dst.KneeBend = Mathf.Lerp(a.KneeBend, b.KneeBend, u);
+            dst.AnklePitch = Mathf.Lerp(a.AnklePitch, b.AnklePitch, u);
+            dst.AnkleRoll = Mathf.Lerp(a.AnkleRoll, b.AnkleRoll, u);
+            dst.ToeCurl = Mathf.Lerp(a.ToeCurl, b.ToeCurl, u);
+        }
+
+        private static void LerpHandState(HandFingerState dst, HandFingerState a, HandFingerState b, float u)
+        {
+            dst.ThumbCurl = Mathf.Lerp(a.ThumbCurl, b.ThumbCurl, u);
+            dst.IndexCurl = Mathf.Lerp(a.IndexCurl, b.IndexCurl, u);
+            dst.MiddleCurl = Mathf.Lerp(a.MiddleCurl, b.MiddleCurl, u);
+            dst.RingCurl = Mathf.Lerp(a.RingCurl, b.RingCurl, u);
+            dst.LittleCurl = Mathf.Lerp(a.LittleCurl, b.LittleCurl, u);
+            dst.FingerSpread = Mathf.Lerp(a.FingerSpread, b.FingerSpread, u);
+            dst.ThumbOpposed = Mathf.Lerp(a.ThumbOpposed, b.ThumbOpposed, u);
+            dst.NaturalCascade = Mathf.Lerp(a.NaturalCascade, b.NaturalCascade, u);
+        }
+
+        private static void ProjectBoneEditsIntoMacroSnapshot(MacroUiSnapshot m, Dictionary<string, Vector3> edits, bool relative)
+        {
+            float add(float cur, float d) => relative ? (cur + d) : d;
+            foreach (var kv in edits)
+            {
+                string n = kv.Key;
+                Vector3 v = kv.Value;
+                if (n.Equals("Spine01", StringComparison.OrdinalIgnoreCase) ||
+                    n.Equals("Spine02", StringComparison.OrdinalIgnoreCase) ||
+                    n.Equals("Spine03", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.SpineArch = Mathf.Clamp(add(m.SpineArch, v.x), -95f, 95f);
+                    m.TorsoTwist = Mathf.Clamp(add(m.TorsoTwist, v.y), -95f, 95f);
+                    m.SpineSide = Mathf.Clamp(add(m.SpineSide, v.z), -65f, 65f);
+                }
+                else if (n.Equals("Kosi01", StringComparison.OrdinalIgnoreCase) || n.Equals("Kosi02", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.PelvisTilt = Mathf.Clamp(add(m.PelvisTilt, v.x), -85f, 85f);
+                    m.PelvisTwist = Mathf.Clamp(add(m.PelvisTwist, v.y), -85f, 85f);
+                    m.PelvisSway = Mathf.Clamp(add(m.PelvisSway, v.z), -65f, 65f);
+                }
+                else if (n.Equals("Neck", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.NeckPitch = Mathf.Clamp(add(m.NeckPitch, v.x), -70f, 70f);
+                    m.NeckYaw = Mathf.Clamp(add(m.NeckYaw, v.y), -70f, 70f);
+                    m.NeckRoll = Mathf.Clamp(add(m.NeckRoll, v.z), -70f, 70f);
+                }
+                else if (n.Equals("Head", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.HeadPitch = Mathf.Clamp(add(m.HeadPitch, v.x), -75f, 75f);
+                    m.HeadYaw = Mathf.Clamp(add(m.HeadYaw, v.y), -95f, 95f);
+                    m.HeadRoll = Mathf.Clamp(add(m.HeadRoll, v.z), -65f, 65f);
+                }
+                else if (n.Equals("Shoulder_L", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.Left.ShoulderForward = Mathf.Clamp(add(m.Left.ShoulderForward, -v.y), -55f, 70f);
+                    m.Left.ShoulderShrug = Mathf.Clamp(add(m.Left.ShoulderShrug, v.z), -40f, 65f);
+                }
+                else if (n.Equals("Shoulder_R", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.Right.ShoulderForward = Mathf.Clamp(add(m.Right.ShoulderForward, v.y), -55f, 70f);
+                    m.Right.ShoulderShrug = Mathf.Clamp(add(m.Right.ShoulderShrug, -v.z), -40f, 65f);
+                }
+                else if (n.Equals("ArmUp00_L", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.Left.ArmTwist = Mathf.Clamp(add(m.Left.ArmTwist, v.x), -145f, 145f);
+                    m.Left.ArmForward = Mathf.Clamp(add(m.Left.ArmForward, v.y), -120f, 175f);
+                    m.Left.ArmRaise = Mathf.Clamp(add(m.Left.ArmRaise, -v.z), -120f, 175f);
+                }
+                else if (n.Equals("ArmUp00_R", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.Right.ArmTwist = Mathf.Clamp(add(m.Right.ArmTwist, v.x), -145f, 145f);
+                    m.Right.ArmForward = Mathf.Clamp(add(m.Right.ArmForward, -v.y), -120f, 175f);
+                    m.Right.ArmRaise = Mathf.Clamp(add(m.Right.ArmRaise, v.z), -120f, 175f);
+                }
+                else if (n.Equals("ArmLow01_L", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.Left.ForearmTwist = Mathf.Clamp(add(m.Left.ForearmTwist, v.x), -145f, 145f);
+                    m.Left.ElbowBend = Mathf.Clamp(add(m.Left.ElbowBend, v.y), -20f, 165f);
+                }
+                else if (n.Equals("ArmLow01_R", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.Right.ForearmTwist = Mathf.Clamp(add(m.Right.ForearmTwist, -v.x), -145f, 145f);
+                    m.Right.ElbowBend = Mathf.Clamp(add(m.Right.ElbowBend, -v.y), -20f, 165f);
+                }
+                else if (n.Equals("Hand_L", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.Left.WristRoll = Mathf.Clamp(add(m.Left.WristRoll, v.x), -110f, 110f);
+                    m.Left.WristYaw = Mathf.Clamp(add(m.Left.WristYaw, v.y), -70f, 70f);
+                    m.Left.WristPitch = Mathf.Clamp(add(m.Left.WristPitch, -v.z), -105f, 105f);
+                }
+                else if (n.Equals("Hand_R", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.Right.WristRoll = Mathf.Clamp(add(m.Right.WristRoll, -v.x), -110f, 110f);
+                    m.Right.WristYaw = Mathf.Clamp(add(m.Right.WristYaw, -v.y), -70f, 70f);
+                    m.Right.WristPitch = Mathf.Clamp(add(m.Right.WristPitch, v.z), -105f, 105f);
+                }
+                else if (n.Equals("LegUp00_L", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.Left.ThighRaise = Mathf.Clamp(add(m.Left.ThighRaise, -v.x), -110f, 175f);
+                    m.Left.ThighTwist = Mathf.Clamp(add(m.Left.ThighTwist, -v.y), -130f, 130f);
+                    m.Left.LegSpread = Mathf.Clamp(add(m.Left.LegSpread, -v.z), -65f, 180f);
+                }
+                else if (n.Equals("LegUp00_R", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.Right.ThighRaise = Mathf.Clamp(add(m.Right.ThighRaise, -v.x), -110f, 175f);
+                    m.Right.ThighTwist = Mathf.Clamp(add(m.Right.ThighTwist, v.y), -130f, 130f);
+                    m.Right.LegSpread = Mathf.Clamp(add(m.Right.LegSpread, v.z), -65f, 180f);
+                }
+                else if (n.Equals("LegLow01_L", StringComparison.OrdinalIgnoreCase))
+                    m.Left.KneeBend = Mathf.Clamp(add(m.Left.KneeBend, v.x), -15f, 165f);
+                else if (n.Equals("LegLow01_R", StringComparison.OrdinalIgnoreCase))
+                    m.Right.KneeBend = Mathf.Clamp(add(m.Right.KneeBend, v.x), -15f, 165f);
+                else if (n.Equals("Foot01_L", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.Left.AnklePitch = Mathf.Clamp(add(m.Left.AnklePitch, v.x), -75f, 110f);
+                    m.Left.AnkleRoll = Mathf.Clamp(add(m.Left.AnkleRoll, v.z), -65f, 65f);
+                }
+                else if (n.Equals("Foot01_R", StringComparison.OrdinalIgnoreCase))
+                {
+                    m.Right.AnklePitch = Mathf.Clamp(add(m.Right.AnklePitch, v.x), -75f, 110f);
+                    m.Right.AnkleRoll = Mathf.Clamp(add(m.Right.AnkleRoll, -v.z), -65f, 65f);
+                }
+                else if (n.Equals("Toes01_L", StringComparison.OrdinalIgnoreCase))
+                    m.Left.ToeCurl = Mathf.Clamp(add(m.Left.ToeCurl, v.x), -65f, 85f);
+                else if (n.Equals("Toes01_R", StringComparison.OrdinalIgnoreCase))
+                    m.Right.ToeCurl = Mathf.Clamp(add(m.Right.ToeCurl, v.x), -65f, 85f);
+                else if (n.StartsWith("Mune", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (n.EndsWith("_L", StringComparison.OrdinalIgnoreCase))
+                        m.SoftLeft.ChestLift = Mathf.Clamp(add(m.SoftLeft.ChestLift, -v.x), -65f, 75f);
+                    else if (n.EndsWith("_R", StringComparison.OrdinalIgnoreCase))
+                        m.SoftRight.ChestLift = Mathf.Clamp(add(m.SoftRight.ChestLift, -v.x), -65f, 75f);
+                }
+            }
+        }
+
+        private static Dictionary<string, Vector3> BuildStandardSculptEdits(string presetLow, Dictionary<string, object> req)
+        {
+            var edits = new Dictionary<string, Vector3>(StringComparer.OrdinalIgnoreCase);
+            switch (presetLow)
+            {
+                case "relaxedstand":
+                case "relaxed_stand":
+                    edits["Kosi01"] = new Vector3(0f, -3f, 2f);
+                    edits["Spine01"] = new Vector3(1.5f, 2.5f, -1.5f);
+                    edits["Spine02"] = new Vector3(1.5f, 1.5f, -1f);
+                    edits["Shoulder_L"] = new Vector3(0f, 0f, -3f);
+                    edits["Shoulder_R"] = new Vector3(0f, 0f, 3f);
+                    edits["ArmUp00_L"] = new Vector3(0f, 4f, 8f);
+                    edits["ArmUp00_R"] = new Vector3(0f, -4f, -8f);
+                    edits["ArmLow01_L"] = new Vector3(0f, 12f, 0f);
+                    edits["ArmLow01_R"] = new Vector3(0f, -12f, 0f);
+                    edits["Neck"] = new Vector3(1.5f, 2f, 1.5f);
+                    edits["Head"] = new Vector3(1.5f, 3f, 2f);
+                    break;
+                case "contrappostoleft":
+                case "contrapposto_left":
+                    edits["Kosi01"] = new Vector3(2f, -8f, 5f);
+                    edits["Spine01"] = new Vector3(-2f, 5f, -4f);
+                    edits["Spine02"] = new Vector3(2f, 4f, -3f);
+                    edits["Spine03"] = new Vector3(1f, 2f, -2f);
+                    edits["Shoulder_L"] = new Vector3(0f, 0f, -5f);
+                    edits["Shoulder_R"] = new Vector3(0f, 0f, 3f);
+                    edits["ArmUp00_L"] = new Vector3(0f, 8f, 10f);
+                    edits["ArmUp00_R"] = new Vector3(0f, -6f, -8f);
+                    edits["ArmLow01_L"] = new Vector3(0f, 18f, 0f);
+                    edits["ArmLow01_R"] = new Vector3(0f, -14f, 0f);
+                    edits["LegUp00_L"] = new Vector3(-5f, -4f, -4f);
+                    edits["LegLow01_L"] = new Vector3(10f, 0f, 0f);
+                    edits["Head"] = new Vector3(3f, -6f, 4f);
+                    break;
+                case "contrappostoright":
+                case "contrapposto_right":
+                    edits["Kosi01"] = new Vector3(2f, 8f, -5f);
+                    edits["Spine01"] = new Vector3(-2f, -5f, 4f);
+                    edits["Spine02"] = new Vector3(2f, -4f, 3f);
+                    edits["Spine03"] = new Vector3(1f, -2f, 2f);
+                    edits["Shoulder_L"] = new Vector3(0f, 0f, -3f);
+                    edits["Shoulder_R"] = new Vector3(0f, 0f, 5f);
+                    edits["ArmUp00_L"] = new Vector3(0f, 6f, 8f);
+                    edits["ArmUp00_R"] = new Vector3(0f, -8f, -10f);
+                    edits["ArmLow01_L"] = new Vector3(0f, 14f, 0f);
+                    edits["ArmLow01_R"] = new Vector3(0f, -18f, 0f);
+                    edits["LegUp00_R"] = new Vector3(-5f, 4f, 4f);
+                    edits["LegLow01_R"] = new Vector3(10f, 0f, 0f);
+                    edits["Head"] = new Vector3(3f, 6f, -4f);
+                    break;
+                case "gentleleanforward":
+                case "gentle_lean_forward":
+                    edits["Spine01"] = new Vector3(5f, 0f, 0f);
+                    edits["Spine02"] = new Vector3(5f, 0f, 0f);
+                    edits["Spine03"] = new Vector3(3f, 0f, 0f);
+                    edits["Neck"] = new Vector3(-6f, 0f, 0f);
+                    edits["Head"] = new Vector3(-4f, 0f, 3f);
+                    break;
+                case "shyposture":
+                case "shy_posture":
+                    edits["Spine01"] = new Vector3(4f, -4f, 2f);
+                    edits["Spine02"] = new Vector3(4f, -3f, 2f);
+                    edits["Shoulder_L"] = new Vector3(0f, 6f, -4f);
+                    edits["Shoulder_R"] = new Vector3(0f, -6f, 4f);
+                    edits["ArmUp00_L"] = new Vector3(0f, 22f, 12f);
+                    edits["ArmUp00_R"] = new Vector3(0f, -22f, -12f);
+                    edits["ArmLow01_L"] = new Vector3(0f, 38f, 0f);
+                    edits["ArmLow01_R"] = new Vector3(0f, -38f, 0f);
+                    edits["Neck"] = new Vector3(6f, -5f, 3f);
+                    edits["Head"] = new Vector3(8f, -8f, 5f);
+                    break;
+                case "warmopenwelcome":
+                case "warm_open_welcome":
+                    edits["Spine01"] = new Vector3(-2f, 3f, -2f);
+                    edits["Spine02"] = new Vector3(-2f, 2f, -1f);
+                    edits["Shoulder_L"] = new Vector3(0f, -4f, -4f);
+                    edits["Shoulder_R"] = new Vector3(0f, 4f, 4f);
+                    edits["ArmUp00_L"] = new Vector3(0f, 12f, -16f);
+                    edits["ArmUp00_R"] = new Vector3(0f, -12f, 16f);
+                    edits["ArmLow01_L"] = new Vector3(0f, 28f, 0f);
+                    edits["ArmLow01_R"] = new Vector3(0f, -28f, 0f);
+                    edits["Head"] = new Vector3(-2f, 2f, -4f);
+                    break;
+            }
+
+            if (req.TryGetValue("bones", out var rawBones) && rawBones is Dictionary<string, object> boneDict)
+            {
+                foreach (var kv in boneDict)
+                {
+                    if (kv.Key.StartsWith("__", StringComparison.Ordinal)) continue;
+                    if (kv.Value is System.Collections.IList lst && lst.Count >= 3)
+                    {
+                        try
+                        {
+                            edits[kv.Key] = new Vector3(
+                                Convert.ToSingle(lst[0], System.Globalization.CultureInfo.InvariantCulture),
+                                Convert.ToSingle(lst[1], System.Globalization.CultureInfo.InvariantCulture),
+                                Convert.ToSingle(lst[2], System.Globalization.CultureInfo.InvariantCulture));
+                        }
+                        catch { }
+                    }
+                }
+            }
+            return edits;
+        }
+
+        private static void ClassifySculptFocus(
+            string presetLow,
+            Dictionary<string, Vector3> edits,
+            out int subTab,
+            out string section,
+            out string drawer,
+            out HandSide? side,
+            out LiveCamFocusMode camMode,
+            out string camHint)
+        {
+            subTab = 0; section = "sculpt_spine"; drawer = null; side = null;
+            camMode = LiveCamFocusMode.FullBody; camHint = "";
+
+            if (!string.IsNullOrEmpty(presetLow))
+            {
+                if (presetLow.Contains("lean")) { subTab = 0; section = "sculpt_spine"; camMode = LiveCamFocusMode.FullBody; return; }
+                subTab = 1; section = "sculpt_arms"; side = HandSide.Both; camMode = LiveCamFocusMode.FullBody; return;
+            }
+
+            bool hasHead = false, hasSpine = false, hasArmL = false, hasArmR = false, hasLegL = false, hasLegR = false;
+            bool hasHandL = false, hasHandR = false, hasFootL = false, hasFootR = false, hasSoft = false;
+
+            foreach (var k in edits.Keys)
+            {
+                if (k.Equals("Head", StringComparison.OrdinalIgnoreCase) || k.Equals("Neck", StringComparison.OrdinalIgnoreCase)) hasHead = true;
+                else if (k.StartsWith("Spine", StringComparison.OrdinalIgnoreCase) || k.StartsWith("Kosi", StringComparison.OrdinalIgnoreCase)) hasSpine = true;
+                else if (k.Equals("Hand_L", StringComparison.OrdinalIgnoreCase)) hasHandL = true;
+                else if (k.Equals("Hand_R", StringComparison.OrdinalIgnoreCase)) hasHandR = true;
+                else if (k.StartsWith("Foot01_L", StringComparison.OrdinalIgnoreCase) || k.StartsWith("Toes01_L", StringComparison.OrdinalIgnoreCase)) hasFootL = true;
+                else if (k.StartsWith("Foot01_R", StringComparison.OrdinalIgnoreCase) || k.StartsWith("Toes01_R", StringComparison.OrdinalIgnoreCase)) hasFootR = true;
+                else if (k.EndsWith("_L", StringComparison.OrdinalIgnoreCase) && (k.StartsWith("Arm", StringComparison.OrdinalIgnoreCase) || k.StartsWith("Shoulder", StringComparison.OrdinalIgnoreCase))) hasArmL = true;
+                else if (k.EndsWith("_R", StringComparison.OrdinalIgnoreCase) && (k.StartsWith("Arm", StringComparison.OrdinalIgnoreCase) || k.StartsWith("Shoulder", StringComparison.OrdinalIgnoreCase))) hasArmR = true;
+                else if (k.EndsWith("_L", StringComparison.OrdinalIgnoreCase) && k.StartsWith("Leg", StringComparison.OrdinalIgnoreCase)) hasLegL = true;
+                else if (k.EndsWith("_R", StringComparison.OrdinalIgnoreCase) && k.StartsWith("Leg", StringComparison.OrdinalIgnoreCase)) hasLegR = true;
+                else if (k.StartsWith("Mune", StringComparison.OrdinalIgnoreCase) || k.StartsWith("Siri", StringComparison.OrdinalIgnoreCase)) hasSoft = true;
+            }
+
+            if (hasSoft && !hasSpine && !hasArmL && !hasArmR && !hasLegL && !hasLegR)
+            {
+                subTab = 4; section = "sculpt_soft_quick"; drawer = "soft_bones"; side = HandSide.Both;
+                camMode = LiveCamFocusMode.TorsoDetail; return;
+            }
+            if ((hasHandL || hasHandR) && !hasSpine && !hasArmL && !hasArmR && !hasLegL && !hasLegR)
+            {
+                subTab = 2; section = "sculpt_wrists_ankles";
+                side = (hasHandL && hasHandR) ? HandSide.Both : (hasHandL ? HandSide.Left : HandSide.Right);
+                camMode = LiveCamFocusMode.HandDetail;
+                camHint = side.Value.ToString().ToLowerInvariant();
+                return;
+            }
+            if ((hasFootL || hasFootR) && !hasSpine && !hasArmL && !hasArmR && !hasLegL && !hasLegR)
+            {
+                subTab = 2; section = "sculpt_wrists_ankles";
+                side = (hasFootL && hasFootR) ? HandSide.Both : (hasFootL ? HandSide.Left : HandSide.Right);
+                camMode = LiveCamFocusMode.FeetDetail;
+                camHint = side.Value.ToString().ToLowerInvariant();
+                return;
+            }
+            if (hasHead && !hasSpine && !hasArmL && !hasArmR && !hasLegL && !hasLegR)
+            {
+                subTab = 0; section = "sculpt_head_neck";
+                camMode = LiveCamFocusMode.FaceDetail;
+                return;
+            }
+            if ((hasArmL || hasArmR) && !hasSpine && !hasLegL && !hasLegR)
+            {
+                subTab = 1; section = "sculpt_arms";
+                side = (hasArmL && hasArmR) ? HandSide.Both : (hasArmL ? HandSide.Left : HandSide.Right);
+                camMode = LiveCamFocusMode.FullBody;
+                return;
+            }
+            if ((hasLegL || hasLegR) && !hasSpine && !hasArmL && !hasArmR)
+            {
+                subTab = 1; section = "sculpt_legs";
+                side = (hasLegL && hasLegR) ? HandSide.Both : (hasLegL ? HandSide.Left : HandSide.Right);
+                camMode = LiveCamFocusMode.FullBody;
+                return;
+            }
+            if (hasSpine)
+            {
+                subTab = 0; section = "sculpt_spine";
+                camMode = LiveCamFocusMode.FullBody;
+            }
+        }
+
+        private static void CommitHybridOverridesFromEdited(
+            RigController rig,
+            SceneActorEntry actor,
+            CachedActorRig cachedRig,
+            PinnedLimbMask pinnedMask,
+            Dictionary<string, Quaternion> editedQuats)
+        {
+            bool spineMustBePreIk = rig.IsRigidShoulderDriveEnabled(actor.ObjectKey) ||
+                (pinnedMask & (PinnedLimbMask.LeftArm | PinnedLimbMask.RightArm | PinnedLimbMask.UpperBody)) != 0;
+            var preIkMap = new Dictionary<string, Quaternion>(StringComparer.OrdinalIgnoreCase);
+            var postIkMap = new Dictionary<string, Quaternion>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < cachedRig.FkBones.Count; i++)
+            {
+                var b = cachedRig.FkBones[i];
+                if (RigController.IsBoneInPinnedLimb(b.NormalizedName, pinnedMask))
+                    continue;
+
+                Quaternion q;
+                if (editedQuats.TryGetValue(b.NormalizedName, out Quaternion eq)) q = eq;
+                else if (b.Transform != null) q = b.Transform.localRotation;
+                else if (b.GuideObject?.changeAmount != null) q = Quaternion.Euler(b.GuideObject.changeAmount.rot);
+                else continue;
+
+                if (RigController.IsPelvisRootBone(b.NormalizedName)) preIkMap[b.NormalizedName] = q;
+                else if (RigController.IsHybridPostIkBodyBone(b.NormalizedName))
+                {
+                    if (spineMustBePreIk && b.NormalizedName.StartsWith("Spine", StringComparison.OrdinalIgnoreCase))
+                        preIkMap[b.NormalizedName] = q;
+                    else
+                        postIkMap[b.NormalizedName] = q;
+                }
+            }
+            rig.SetHybridBoneOverrides(actor, preIkMap, postIkMap);
+        }
+
+        private static bool TryHandleExtendedUiSculptPreset(
+            SceneActorEntry actor,
+            string presetLow,
+            bool liveOn,
+            bool zoomOn,
+            out Dictionary<string, object> result,
+            out float waitSec)
+        {
+            result = null;
+            waitSec = 0f;
+            if (string.IsNullOrEmpty(presetLow)) return false;
+
+            var sculptor = PoseAliveStudio.Plugin.Sculptor;
+            var pins = PoseAliveStudio.Plugin.PinSolver;
+            var mounts = PoseAliveStudio.Plugin.MountEngine;
+            int key = actor.ObjectKey;
+            string msg = "";
+            bool ok = false;
+
+            if (presetLow == "full_reset" || presetLow == "fullreset")
+            {
+                PoseAliveStudio.Plugin.Window?.TriggerFullResetFromMcp(actor);
+                if (PoseAliveStudio.Plugin.Window == null)
+                    sculptor.FullResetActorToSessionStart(actor, pins, mounts, out msg);
+                else
+                    msg = $"Full Reset complete for {actor.Name}.";
+                FocusLiveCamera(key, LiveCamFocusMode.FullBody, -1, "", null, 0.36f);
+                waitSec = (liveOn || zoomOn) ? 0.36f : 0f;
+                result = new Dictionary<string, object> { { "ok", true }, { "actorKey", key }, { "preset", "full_reset" }, { "status", msg } };
+                return true;
+            }
+
+            if (presetLow == "snap_to_floor" || presetLow == "snaptofloor")
+            {
+                NotifyLiveUi(1, 0, "sculpt_orient", key, $"Snapping {actor.Name} to floor Y=0", openDrawer: "body_orient");
+                ok = sculptor.SnapActorToFloor(actor, pins, out msg, 0f);
+                FocusLiveCamera(key, LiveCamFocusMode.FullBody, -1, "", null, 0.36f);
+                waitSec = (liveOn || zoomOn) ? 0.36f : 0f;
+                result = new Dictionary<string, object> { { "ok", ok }, { "actorKey", key }, { "preset", "snap_to_floor" }, { "status", msg } };
+                return true;
+            }
+
+            BodyOrientationPreset? orientPreset = null;
+            if (presetLow == "orient_upright") orientPreset = BodyOrientationPreset.Upright;
+            else if (presetLow == "orient_lie_back") orientPreset = BodyOrientationPreset.LieBack;
+            else if (presetLow == "orient_lie_front") orientPreset = BodyOrientationPreset.LieFront;
+            else if (presetLow == "orient_side_left") orientPreset = BodyOrientationPreset.LieSideLeft;
+            else if (presetLow == "orient_side_right") orientPreset = BodyOrientationPreset.LieSideRight;
+            else if (presetLow == "orient_handstand") orientPreset = BodyOrientationPreset.Handstand;
+
+            if (orientPreset.HasValue)
+            {
+                NotifyLiveUi(1, 0, "sculpt_orient", key, $"3D Orientation -> {orientPreset.Value}", openDrawer: "body_orient");
+                ok = sculptor.ApplyBodyOrientationPreset(actor, orientPreset.Value, pins, snapToFloor: true, out msg);
+                FocusLiveCamera(key, LiveCamFocusMode.FullBody, -1, "", null, 0.38f);
+                waitSec = (liveOn || zoomOn) ? 0.38f : 0f;
+                result = new Dictionary<string, object> { { "ok", ok }, { "actorKey", key }, { "preset", presetLow }, { "status", msg } };
+                return true;
+            }
+
+            BodyAssistMode? assistMode = null;
+            if (presetLow == "assist_squat" || presetLow == "assist_squat_plie") assistMode = BodyAssistMode.SquatPlie;
+            else if (presetLow == "assist_dance_iso") assistMode = BodyAssistMode.DanceIsolation;
+            else if (presetLow == "assist_yoga_4pt") assistMode = BodyAssistMode.YogaFourPoint;
+            else if (presetLow == "assist_single_leg_l") assistMode = BodyAssistMode.SingleLegLeft;
+            else if (presetLow == "assist_single_leg_r") assistMode = BodyAssistMode.SingleLegRight;
+            else if (presetLow == "assist_free_fk") assistMode = BodyAssistMode.None;
+
+            if (assistMode.HasValue)
+            {
+                NotifyLiveUi(1, 0, "sculpt_locks", key, $"Body Assist Mode -> {assistMode.Value}");
+                ok = sculptor.ApplyBodyAssistPreset(actor, assistMode.Value, pins, out msg);
+                FocusLiveCamera(key, LiveCamFocusMode.FullBody, -1, "", null, 0.36f);
+                waitSec = (liveOn || zoomOn) ? 0.36f : 0f;
+                result = new Dictionary<string, object> { { "ok", ok }, { "actorKey", key }, { "preset", presetLow }, { "status", msg } };
+                return true;
+            }
+
+            if (presetLow == "extreme_rom_on" || presetLow == "extreme_rom_off")
+            {
+                sculptor.ExtremeRom = presetLow == "extreme_rom_on";
+                NotifyLiveUi(1, 0, "sculpt_locks", key, $"Extreme Flexibility ROM -> {(sculptor.ExtremeRom ? "ON" : "OFF")}");
+                waitSec = liveOn ? 0.22f : 0f;
+                result = new Dictionary<string, object> { { "ok", true }, { "actorKey", key }, { "extremeRom", sculptor.ExtremeRom } };
+                return true;
+            }
+
+            if (presetLow == "mirror_l_to_r" || presetLow == "mirror_r_to_l" || presetLow == "flip_full_pose")
+            {
+                NotifyLiveUi(1, 0, "sculpt_symmetry", key, $"Symmetry -> {presetLow}");
+                if (presetLow == "flip_full_pose") sculptor.FlipFullPose(actor, out msg);
+                else sculptor.MirrorPose(actor, presetLow == "mirror_l_to_r", out msg);
+                FocusLiveCamera(key, LiveCamFocusMode.FullBody, -1, "", null, 0.34f);
+                waitSec = (liveOn || zoomOn) ? 0.34f : 0f;
+                result = new Dictionary<string, object> { { "ok", true }, { "actorKey", key }, { "preset", presetLow }, { "status", msg } };
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool HasExtendedMacroKeys(Dictionary<string, object> d)
+        {
+            foreach (var k in d.Keys)
+                if (k.StartsWith("__", StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        private static System.Collections.IEnumerator ExecuteExtendedMacroGlideCoroutine(
+            SceneActorEntry actor,
+            Dictionary<string, object> d,
+            bool liveOn,
+            bool zoomOn,
+            Action<Dictionary<string, object>> onDone)
+        {
+            var sculptor = PoseAliveStudio.Plugin.Sculptor;
+            var pins = PoseAliveStudio.Plugin.PinSolver;
+            var m = sculptor.GetMacros(actor.ObjectKey);
+            int key = actor.ObjectKey;
+
+            var startM = CaptureMacroUiSnapshot(m);
+            var targetM = CaptureMacroUiSnapshot(m);
+            var applied = new List<object>();
+
+            int uiSubTab = 0;
+            string uiSec = "sculpt_hips";
+            string uiDrawer = null;
+            int? steerIdx = null;
+            LiveCamFocusMode camMode = LiveCamFocusMode.FullBody;
+            string camHint = "";
+
+            Vector3? ikSteerTarget = null;
+            PinnedLimbMask ikSteerLimb = PinnedLimbMask.None;
+            float? footRollTarget = null;
+            PinnedLimbMask footRollLimb = PinnedLimbMask.None;
+
+            foreach (var kv in d)
+            {
+                if (!(kv.Value is System.Collections.IList lst) || lst.Count < 1) continue;
+                float x = Convert.ToSingle(lst[0], System.Globalization.CultureInfo.InvariantCulture);
+                float y = lst.Count >= 2 ? Convert.ToSingle(lst[1], System.Globalization.CultureInfo.InvariantCulture) : 0f;
+                float z = lst.Count >= 3 ? Convert.ToSingle(lst[2], System.Globalization.CultureInfo.InvariantCulture) : 0f;
+                string k = kv.Key.ToLowerInvariant();
+
+                if (k == "__hip_shift")
+                {
+                    targetM.HipShiftX = x; targetM.HipShiftY = y; targetM.HipShiftZ = z;
+                    uiSubTab = 0; uiSec = "sculpt_hips"; camMode = LiveCamFocusMode.FullBody;
+                    applied.Add(kv.Key);
+                }
+                else if (k == "__split_spine")
+                {
+                    targetM.LowerBackArch = x; targetM.UpperChestArch = y; targetM.UpperChestSide = z;
+                    uiSubTab = 0; uiSec = "sculpt_split_spine"; uiDrawer = "split_spine"; camMode = LiveCamFocusMode.TorsoDetail;
+                    applied.Add(kv.Key);
+                }
+                else if (k == "__ribcage")
+                {
+                    targetM.RibcageShiftX = x; targetM.RibcageShiftZ = y; targetM.UpperChestTwist = z;
+                    uiSubTab = 0; uiSec = "sculpt_split_spine"; uiDrawer = "split_spine"; camMode = LiveCamFocusMode.TorsoDetail;
+                    applied.Add(kv.Key);
+                }
+                else if (k == "__soft_chest")
+                {
+                    targetM.SoftLeft.ChestLift = targetM.SoftRight.ChestLift = x;
+                    targetM.SoftLeft.ChestSquish = targetM.SoftRight.ChestSquish = y;
+                    targetM.SoftLeft.ChestRoll = targetM.SoftRight.ChestRoll = z;
+                    uiSubTab = 4; uiSec = "sculpt_soft_quick"; camMode = LiveCamFocusMode.TorsoDetail;
+                    applied.Add(kv.Key);
+                }
+                else if (k == "__soft_glutes")
+                {
+                    targetM.SoftLeft.GluteShift = x; targetM.SoftRight.GluteShift = lst.Count >= 2 ? y : x;
+                    uiSubTab = 4; uiSec = "sculpt_soft_quick"; camMode = LiveCamFocusMode.TorsoDetail; camHint = "glute";
+                    applied.Add(kv.Key);
+                }
+                else if (k == "__ik_steer_lfoot" || k == "__ik_steer_rfoot" || k == "__ik_steer_lhand" || k == "__ik_steer_rhand")
+                {
+                    ikSteerTarget = new Vector3(x, y, z);
+                    ikSteerLimb = k.EndsWith("lfoot") ? PinnedLimbMask.LeftLeg
+                                : (k.EndsWith("rfoot") ? PinnedLimbMask.RightLeg
+                                : (k.EndsWith("lhand") ? PinnedLimbMask.LeftArm : PinnedLimbMask.RightArm));
+                    steerIdx = k.EndsWith("lfoot") ? 0 : (k.EndsWith("rfoot") ? 1 : (k.EndsWith("lhand") ? 2 : 3));
+                    uiSubTab = 1; uiSec = "sculpt_ik_steer"; uiDrawer = "ik_steer";
+                    bool isFt = (steerIdx.Value == 0 || steerIdx.Value == 1);
+                    camMode = isFt ? LiveCamFocusMode.FeetDetail : LiveCamFocusMode.HandDetail;
+                    camHint = (steerIdx.Value == 0 || steerIdx.Value == 2) ? "left" : "right";
+                    applied.Add(kv.Key);
+                }
+                else if (k == "__foot_roll_l" || k == "__foot_roll_r")
+                {
+                    footRollTarget = x;
+                    footRollLimb = k.EndsWith("_l") ? PinnedLimbMask.LeftLeg : PinnedLimbMask.RightLeg;
+                    steerIdx = k.EndsWith("_l") ? 0 : 1;
+                    uiSubTab = 1; uiSec = "sculpt_ik_steer"; uiDrawer = "ik_steer";
+                    camMode = LiveCamFocusMode.FeetDetail;
+                    camHint = k.EndsWith("_l") ? "left" : "right";
+                    applied.Add(kv.Key);
+                }
+            }
+
+            NotifyLiveUi(1, uiSubTab, uiSec, key, $"Live Macro Sculpt: {string.Join(", ", applied)}", openDrawer: uiDrawer, ikSteerLimbIdx: steerIdx);
+            FocusLiveCamera(key, camMode, -1, camHint, null, 0.36f);
+
+            Vector3 startSteer = ikSteerTarget.HasValue ? pins.GetLimbSteerOffsetCm(actor, ikSteerLimb) : Vector3.zero;
+            float startRoll = footRollTarget.HasValue ? pins.GetFootRollDeg(key, footRollLimb) : 0f;
+
+            float dur = (liveOn || zoomOn) ? DefaultLiveGlideSec : 0f;
+            float elapsed = 0f;
+            int guard = 0;
+
+            while (true)
+            {
+                float rawT = dur > 0.001f ? Mathf.Clamp01(elapsed / dur) : 1f;
+                float u = rawT * rawT * (3f - 2f * rawT);
+
+                ApplyInterpolatedMacroUiSnapshot(m, startM, targetM, u);
+                if (!ikSteerTarget.HasValue && !footRollTarget.HasValue)
+                    sculptor.ApplyMacros(actor, pins.HasActivePinsForActor(key), out _);
+
+                if (ikSteerTarget.HasValue)
+                    pins.SteerLimbWorldOffsetCm(actor, ikSteerLimb, Vector3.Lerp(startSteer, ikSteerTarget.Value, u), out _);
+                if (footRollTarget.HasValue)
+                    pins.SetFootRollDeg(actor, footRollLimb, Mathf.Lerp(startRoll, footRollTarget.Value, u), out _);
+
+                if (rawT >= 1f || ++guard > 60) break;
+                yield return null;
+                elapsed += Mathf.Min(Time.unscaledDeltaTime, 0.05f);
+            }
+
+            if (PoseAliveStudio.Plugin.Life != null && PoseAliveStudio.Plugin.Life.MasterEnabled &&
+                !(PoseAliveStudio.Plugin.Motion != null && PoseAliveStudio.Plugin.Motion.IsPlaying))
+            {
+                PoseAliveStudio.Plugin.Life.RefreshAnchorForActor(actor);
+            }
+
+            SpatialWorldService.InvalidateCache();
+            onDone?.Invoke(new Dictionary<string, object>
+            {
+                { "ok", applied.Count > 0 },
+                { "actorKey", key },
+                { "appliedMacros", applied },
+                { "liveUiSection", uiSec },
+                { "cameraFocus", camMode.ToString() }
+            });
+        }
     }
 }

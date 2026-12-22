@@ -22,7 +22,7 @@ namespace HS2_Studio_MCP
     {
         public const string PluginGuid = "com.hs2.studio.mcp";
         public const string PluginName = "HS2 Studio MCP Director";
-        public const string PluginVersion = "0.5.0";
+        public const string PluginVersion = "0.5.3";
         public const int Port = 9895;
 
         internal static Plugin Instance { get; private set; }
@@ -66,8 +66,11 @@ namespace HS2_Studio_MCP
             }
             if (StudioAPI.StudioLoaded)
             {
-                try { CameraDirectorService.Update(Mathf.Min(Time.deltaTime, 0.1f)); }
+                float dt = Mathf.Min(Time.deltaTime, 0.1f);
+                try { CameraDirectorService.Update(dt); }
                 catch (Exception ex) { Log.LogDebug("CameraDirectorService.Update: " + ex.Message); }
+                try { CameraCaptureService.TickLiveShowcaseCamera(dt); }
+                catch (Exception ex) { Log.LogDebug("CameraCaptureService.TickLiveShowcaseCamera: " + ex.Message); }
             }
         }
 
@@ -167,13 +170,83 @@ namespace HS2_Studio_MCP
                     return;
                 }
 
-                // Async natural standing base pose initializer (loads idle clip -> waits frames -> converts to Pure FK)
+                // Async Live Showcase PoseAlive coroutines (live UI tab/drawer/auto-scroll + smooth slider glide + auto-zoom camera!)
                 if (path == "/posealive/init_natural_pose")
                 {
-                    var initRes = RunOnMainCoroutine<Dictionary<string, object>>(
-                        cb => PoseAliveAdapter.InitNaturalPoseCoroutine(body, cb),
-                        15000);
-                    WriteJson(ctx.Response, 200, initRes ?? new Dictionary<string, object> { { "ok", false }, { "error", "Init natural pose timed out." } });
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.InitNaturalPoseCoroutine(body, cb), 15000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "Init natural pose timed out." } });
+                    return;
+                }
+                if (path == "/posealive/sculpt_pose")
+                {
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.SculptPoseCoroutine(body, cb), 15000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "Sculpt pose timed out." } });
+                    return;
+                }
+                if (path == "/posealive/hand_grip")
+                {
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.SetHandGripCoroutine(body, cb), 15000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "Hand grip timed out." } });
+                    return;
+                }
+                if (path == "/posealive/face_preset")
+                {
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.SetFacePresetCoroutine(body, cb), 15000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "Face preset timed out." } });
+                    return;
+                }
+                if (path == "/posealive/align_actors")
+                {
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.AlignActorsCoroutine(body, cb), 15000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "Align actors timed out." } });
+                    return;
+                }
+                if (path == "/posealive/mount")
+                {
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.ManageMountCoroutine(body, cb), 15000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "Mount timed out." } });
+                    return;
+                }
+                if (path == "/posealive/head_aim")
+                {
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.SetHeadAimCoroutine(body, cb), 15000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "Head aim timed out." } });
+                    return;
+                }
+                if (path == "/posealive/pin_feet")
+                {
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.PinFeetOrManagePinsCoroutine(body, cb), 15000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "Pin feet timed out." } });
+                    return;
+                }
+                if (path == "/posealive/pin_limb")
+                {
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.PinLimbCoroutine(body, cb), 15000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "Pin limb timed out." } });
+                    return;
+                }
+                if (path == "/posealive/life")
+                {
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.SetProceduralLifeCoroutine(body, cb), 15000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "Procedural life timed out." } });
+                    return;
+                }
+                if (path == "/posealive/keypose")
+                {
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.ControlKeyPosesCoroutine(body, cb), 15000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "KeyPose timed out." } });
+                    return;
+                }
+                if (path == "/posealive/posebridge/import")
+                {
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.ImportPoseBridgeCoroutine(body, cb), 20000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "PoseBridge import timed out." } });
+                    return;
+                }
+                if (path == "/posealive/posebridge/control")
+                {
+                    var r = RunOnMainCoroutine<Dictionary<string, object>>(cb => PoseAliveAdapter.ControlPoseBridgeCoroutine(body, cb), 15000);
+                    WriteJson(ctx.Response, 200, r ?? new Dictionary<string, object> { { "ok", false }, { "error", "PoseBridge control timed out." } });
                     return;
                 }
 

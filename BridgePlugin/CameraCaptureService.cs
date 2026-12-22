@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Studio;
 using UnityEngine;
 
@@ -26,6 +27,17 @@ namespace HS2_Studio_MCP
         public Vector3 SubjectAnchor = Vector3.zero;
         public HashSet<int> TargetIgnoreKeys = new HashSet<int>();
         public List<Vector3> SubjectProbePoints = new List<Vector3>();
+    }
+
+    internal enum LiveCamFocusMode
+    {
+        FullBody,
+        FaceDetail,
+        HandDetail,
+        FeetDetail,
+        TorsoDetail,
+        ContactPoint,
+        PropFull
     }
 
     internal static class CameraCaptureService
@@ -99,6 +111,7 @@ namespace HS2_Studio_MCP
 
         public static Dictionary<string, object> SetCamera(Vector3 pos, Vector3 target, float fov, float rollDeg)
         {
+            CancelLiveCameraGlide();
             ApplyCameraRaw(pos, target, fov, rollDeg);
             return new Dictionary<string, object>
             {
@@ -914,6 +927,473 @@ namespace HS2_Studio_MCP
                 { "frameCount", frames.Count },
                 { "frames", frames }
             });
+        }
+
+        // ===================================================================== LIVE AUTO-ZOOM SHOWCASE CAMERA (v0.5.3)
+
+        private static bool _liveGlideActive;
+        private static Vector3 _glideStartPos;
+        private static Vector3 _glideStartTarget;
+        private static float _glideStartFov = 34f;
+        private static Vector3 _glideEndPos;
+        private static Vector3 _glideEndTarget;
+        private static float _glideEndFov = 34f;
+        private static float _glideElapsed;
+        private static float _glideDuration = 0.36f;
+
+        public static bool IsLiveCameraGliding => _liveGlideActive;
+
+        public static void CancelLiveCameraGlide()
+        {
+            _liveGlideActive = false;
+        }
+
+        public static bool IsLiveUiFollowEnabled()
+        {
+            if (Plugin.Ecosystem == null || !Plugin.Ecosystem.HasPoseAliveStudio)
+                return false;
+            return ReadPoseAliveLiveUiFlag();
+        }
+
+        public static bool IsLiveAutoZoomEnabled()
+        {
+            if (Plugin.Ecosystem == null || !Plugin.Ecosystem.HasPoseAliveStudio)
+                return true;
+            return ReadPoseAliveAutoZoomFlag();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool ReadPoseAliveLiveUiFlag()
+        {
+            try
+            {
+                return PoseAliveStudio.Plugin.Window != null && PoseAliveStudio.Plugin.Window.LiveMcpFollow;
+            }
+            catch { return false; }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool ReadPoseAliveAutoZoomFlag()
+        {
+            try
+            {
+                return PoseAliveStudio.Plugin.Window == null || PoseAliveStudio.Plugin.Window.LiveAutoZoomCamera;
+            }
+            catch { return true; }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool TryGetPoseAliveLeftWindowOverlap(out float leftCoverFraction)
+        {
+            leftCoverFraction = 0f;
+            try
+            {
+                if (Plugin.Ecosystem == null || !Plugin.Ecosystem.HasPoseAliveStudio)
+                    return false;
+                var win = PoseAliveStudio.Plugin.Window;
+                if (win == null || !win.IsVisible)
+                    return false;
+                Rect r = win.CurrentWindowRect;
+                if (Screen.width > 100 && r.center.x < Screen.width * 0.55f)
+                {
+                    leftCoverFraction = Mathf.Clamp((r.x + r.width) / Screen.width, 0f, 0.55f);
+                    return leftCoverFraction > 0.05f;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool IsPointerOverPoseAliveUi()
+        {
+            try
+            {
+                if (Plugin.Ecosystem == null || !Plugin.Ecosystem.HasPoseAliveStudio)
+                    return false;
+                return PoseAliveStudio.Plugin.Window != null &&
+                       PoseAliveStudio.Plugin.Window.IsVisible &&
+                       PoseAliveStudio.Plugin.Window.IsPointerOverWindow;
+            }
+            catch { return false; }
+        }
+
+        public static void TickLiveShowcaseCamera(float dt)
+        {
+            if (!_liveGlideActive) return;
+
+            // Yield immediately if user manually orbits/pans in the Studio viewport
+            if ((Input.GetMouseButtonDown(0) || Input.GetMouseButtonDown(1) || Input.GetMouseButtonDown(2)) && !IsPointerOverPoseAliveUi())
+            {
+                _liveGlideActive = false;
+                return;
+            }
+
+            _glideElapsed += Mathf.Max(0f, dt);
+            float rawT = _glideDuration > 0.001f ? Mathf.Clamp01(_glideElapsed / _glideDuration) : 1f;
+            float u = rawT * rawT * (3f - 2f * rawT);
+
+            Vector3 curPos = Vector3.Lerp(_glideStartPos, _glideEndPos, u);
+            Vector3 curTarget = Vector3.Lerp(_glideStartTarget, _glideEndTarget, u);
+            float curFov = Mathf.Lerp(_glideStartFov, _glideEndFov, u);
+
+            ApplyCameraRaw(curPos, curTarget, curFov, 0f);
+
+            if (rawT >= 1f)
+                _liveGlideActive = false;
+        }
+
+        public static void BeginLiveCameraGlide(Vector3 endPos, Vector3 endTarget, float endFov, float durationSec = 0.36f)
+        {
+            var cam = Camera.main;
+            var cur = GetCameraState();
+
+            _glideStartPos = cam != null ? cam.transform.position : endPos;
+            _glideStartTarget = endTarget;
+            _glideStartFov = cam != null ? cam.fieldOfView : endFov;
+
+            try
+            {
+                if (cur.TryGetValue("pos", out var pRaw) && pRaw is List<object> lp && lp.Count >= 3)
+                    _glideStartPos = new Vector3(Convert.ToSingle(lp[0]), Convert.ToSingle(lp[1]), Convert.ToSingle(lp[2]));
+                if (cur.TryGetValue("target", out var tRaw) && tRaw is List<object> lt && lt.Count >= 3)
+                    _glideStartTarget = new Vector3(Convert.ToSingle(lt[0]), Convert.ToSingle(lt[1]), Convert.ToSingle(lt[2]));
+                if (cur.TryGetValue("fov", out var fRaw))
+                    _glideStartFov = Convert.ToSingle(fRaw);
+            }
+            catch { }
+
+            _glideEndPos = endPos;
+            _glideEndTarget = endTarget;
+            _glideEndFov = Mathf.Clamp(endFov, 14f, 62f);
+            _glideElapsed = 0f;
+            _glideDuration = Mathf.Max(0.05f, durationSec);
+
+            // If camera is already right on target, skip unnecessary jitter
+            if (Vector3.Distance(_glideStartPos, _glideEndPos) < 0.08f &&
+                Vector3.Distance(_glideStartTarget, _glideEndTarget) < 0.05f &&
+                Mathf.Abs(_glideStartFov - _glideEndFov) < 0.3f)
+            {
+                ApplyCameraRaw(_glideEndPos, _glideEndTarget, _glideEndFov, 0f);
+                _liveGlideActive = false;
+                return;
+            }
+
+            _liveGlideActive = true;
+        }
+
+        /// <summary>
+        /// Smoothly positions the Studio camera for Live Showcase:
+        /// - FullBody / PropFull: slightly farther away so the entire head-to-boot body is clearly visible.
+        /// - FaceDetail / HandDetail / FeetDetail / TorsoDetail / ContactPoint: zooms smoothly in onto the
+        ///   exact body region being modified so every finger, eye, ankle, or contact change is unmistakable!
+        /// - Automatically offsets framing to the right when PoseAlive Studio's window is open on the left.
+        /// </summary>
+        public static bool FocusLiveCameraOnActor(
+            int actorKey,
+            LiveCamFocusMode mode,
+            int secondaryKey = -1,
+            string detailHint = "",
+            Vector3? explicitWorldPoint = null,
+            float glideDuration = 0.38f)
+        {
+            if (!IsLiveAutoZoomEnabled()) return false;
+            var studio = global::Studio.Studio.Instance;
+            if (studio == null || studio.dicObjectCtrl == null) return false;
+
+            OCIChar primaryChar = null;
+            if (actorKey >= 0 && studio.dicObjectCtrl.TryGetValue(actorKey, out var oci1) && oci1 is OCIChar c1 && StudioReflect.IsValidObject(actorKey, c1))
+                primaryChar = c1;
+            if (primaryChar == null)
+            {
+                foreach (var kv in studio.dicObjectCtrl)
+                {
+                    if (kv.Value is OCIChar fc && StudioReflect.IsValidObject(kv.Key, fc))
+                    {
+                        primaryChar = fc;
+                        actorKey = kv.Key;
+                        break;
+                    }
+                }
+            }
+            if (primaryChar == null) return false;
+
+            ObjectCtrlInfo secondaryObj = null;
+            if (secondaryKey >= 0 && secondaryKey != actorKey &&
+                studio.dicObjectCtrl.TryGetValue(secondaryKey, out var oci2) &&
+                StudioReflect.IsValidObject(secondaryKey, oci2))
+            {
+                secondaryObj = oci2;
+            }
+
+            var lms = SpatialWorldService.GetActorLandmarks(primaryChar);
+            SpatialWorldService.TryComputeCharacterBounds(primaryChar, out Bounds cb);
+            float charH = Mathf.Max(8.0f, cb.size.y > 4.0f ? cb.size.y : SpatialWorldService.MeasureCharacterHeight(primaryChar));
+
+            Vector3 bodyFwd = primaryChar.charInfo != null ? primaryChar.charInfo.transform.forward : Vector3.forward;
+            bodyFwd.y = 0f;
+            if (bodyFwd.sqrMagnitude < 1e-4f) bodyFwd = Vector3.forward; else bodyFwd.Normalize();
+
+            Vector3 headFront = bodyFwd;
+            Transform headBone = SpatialWorldService.FindCharacterBone(primaryChar, "cf_J_Head", "cm_J_Head", "Head");
+            if (headBone != null)
+            {
+                Vector3 hf = headBone.forward;
+                hf.y = 0f;
+                if (hf.sqrMagnitude > 1e-4f)
+                {
+                    hf.Normalize();
+                    if (Vector3.Dot(hf, bodyFwd) > -0.15f)
+                        headFront = (bodyFwd * 0.35f + hf * 0.65f).normalized;
+                }
+            }
+
+            string hint = (detailHint ?? string.Empty).Trim().ToLowerInvariant();
+            Vector3 lookTarget = new Vector3(cb.center.x, cb.min.y + charH * 0.52f, cb.center.z);
+            Vector3 viewFront = bodyFwd;
+            float azimuthDeg = 14f;
+            float elevationDeg = 6f;
+            float fov = 34f;
+            float dist = Mathf.Clamp(charH * 2.25f, 34f, 54f);
+
+            var ignoreSet = new HashSet<int> { actorKey };
+            if (secondaryKey >= 0) ignoreSet.Add(secondaryKey);
+
+            switch (mode)
+            {
+                case LiveCamFocusMode.FaceDetail:
+                {
+                    Vector3 facePt = lms.ContainsKey("eyes_mid")
+                        ? lms["eyes_mid"]
+                        : (lms.ContainsKey("head") ? lms["head"] : new Vector3(cb.center.x, cb.max.y - 1.3f, cb.center.z));
+                    lookTarget = facePt - Vector3.up * 0.25f;
+                    viewFront = headFront;
+                    azimuthDeg = 8f;
+                    elevationDeg = 2f;
+                    fov = 32f;
+                    dist = 6.2f;
+                    break;
+                }
+
+                case LiveCamFocusMode.HandDetail:
+                {
+                    bool hasL = lms.TryGetValue("hand_L", out Vector3 hL);
+                    bool hasR = lms.TryGetValue("hand_R", out Vector3 hR);
+                    if (hint.Contains("left") && hasL)
+                    {
+                        lookTarget = hL;
+                        azimuthDeg = -20f;
+                        dist = 5.8f;
+                    }
+                    else if (hint.Contains("right") && hasR)
+                    {
+                        lookTarget = hR;
+                        azimuthDeg = 20f;
+                        dist = 5.8f;
+                    }
+                    else if (hasL && hasR)
+                    {
+                        lookTarget = (hL + hR) * 0.5f;
+                        float sep = Vector3.Distance(hL, hR);
+                        azimuthDeg = 10f;
+                        dist = Mathf.Clamp(5.6f + sep * 1.15f, 6.0f, 12.5f);
+                    }
+                    else
+                    {
+                        lookTarget = lms.ContainsKey("chest") ? lms["chest"] : cb.center;
+                        dist = 9.0f;
+                    }
+                    viewFront = bodyFwd;
+                    elevationDeg = 7f;
+                    fov = 32f;
+                    break;
+                }
+
+                case LiveCamFocusMode.FeetDetail:
+                {
+                    bool hasFL = lms.TryGetValue("foot_L", out Vector3 fL);
+                    bool hasFR = lms.TryGetValue("foot_R", out Vector3 fR);
+                    if (hint.Contains("left") && hasFL)
+                    {
+                        lookTarget = fL + Vector3.up * 0.45f;
+                        azimuthDeg = -24f;
+                        dist = 8.2f;
+                    }
+                    else if (hint.Contains("right") && hasFR)
+                    {
+                        lookTarget = fR + Vector3.up * 0.45f;
+                        azimuthDeg = 24f;
+                        dist = 8.2f;
+                    }
+                    else if (hasFL && hasFR)
+                    {
+                        lookTarget = (fL + fR) * 0.5f + Vector3.up * 0.55f;
+                        azimuthDeg = 22f;
+                        dist = 9.8f;
+                    }
+                    else
+                    {
+                        lookTarget = new Vector3(cb.center.x, cb.min.y + 1.2f, cb.center.z);
+                        dist = 9.8f;
+                    }
+                    viewFront = bodyFwd;
+                    elevationDeg = 11f;
+                    fov = 32f;
+                    break;
+                }
+
+                case LiveCamFocusMode.TorsoDetail:
+                {
+                    if ((hint.Contains("hip") || hint.Contains("pelvis") || hint.Contains("glute")) && lms.TryGetValue("pelvis", out Vector3 pelv))
+                        lookTarget = pelv + Vector3.up * 0.5f;
+                    else if (lms.TryGetValue("chest", out Vector3 ch))
+                        lookTarget = ch - Vector3.up * 0.4f;
+                    else
+                        lookTarget = new Vector3(cb.center.x, cb.min.y + charH * 0.65f, cb.center.z);
+
+                    viewFront = bodyFwd;
+                    azimuthDeg = 18f;
+                    elevationDeg = 5f;
+                    fov = 33f;
+                    dist = 13.5f;
+                    break;
+                }
+
+                case LiveCamFocusMode.ContactPoint:
+                {
+                    if (explicitWorldPoint.HasValue)
+                    {
+                        lookTarget = explicitWorldPoint.Value;
+                    }
+                    else if (hint.Contains("left") && lms.TryGetValue("hand_L", out Vector3 cL))
+                    {
+                        lookTarget = cL;
+                    }
+                    else if (lms.TryGetValue("hand_R", out Vector3 cR))
+                    {
+                        lookTarget = cR;
+                    }
+                    else if (lms.TryGetValue("chest", out Vector3 cCh))
+                    {
+                        lookTarget = cCh;
+                    }
+
+                    if (secondaryObj is OCIChar secChar)
+                    {
+                        Vector3 axis = secChar.charInfo.transform.position - primaryChar.charInfo.transform.position;
+                        axis.y = 0f;
+                        if (axis.sqrMagnitude > 0.05f)
+                            viewFront = Vector3.Cross(Vector3.up, axis.normalized).normalized;
+                        azimuthDeg = 18f;
+                    }
+                    else
+                    {
+                        viewFront = bodyFwd;
+                        azimuthDeg = 26f;
+                    }
+                    elevationDeg = 8f;
+                    fov = 32f;
+                    dist = 7.4f;
+                    break;
+                }
+
+                case LiveCamFocusMode.PropFull:
+                {
+                    Bounds comb = cb;
+                    if (secondaryObj != null && SpatialWorldService.TryComputeObjectBounds(secondaryObj, out Bounds pb))
+                        comb.Encapsulate(pb);
+                    float fullH = Mathf.Max(charH, comb.size.y);
+                    float horiz = Mathf.Max(comb.size.x, comb.size.z);
+                    lookTarget = new Vector3(comb.center.x, comb.min.y + fullH * 0.52f, comb.center.z);
+                    viewFront = bodyFwd;
+                    azimuthDeg = 24f;
+                    elevationDeg = 10f;
+                    fov = 34f;
+                    dist = Mathf.Clamp(Mathf.Max(fullH * 2.25f, horiz * 2.05f), 32f, 60f);
+                    break;
+                }
+
+                default: // FullBody (slightly farther away so head-to-boot full body is clearly visible!)
+                {
+                    Bounds comb = cb;
+                    if (secondaryObj != null && SpatialWorldService.TryComputeObjectBounds(secondaryObj, out Bounds sb))
+                    {
+                        comb.Encapsulate(sb);
+                        if (secondaryObj is OCIChar secC)
+                        {
+                            Vector3 line = sb.center - cb.center;
+                            line.y = 0f;
+                            Vector3 f2 = secC.charInfo != null ? secC.charInfo.transform.forward : Vector3.forward;
+                            f2.y = 0f;
+                            if (line.sqrMagnitude > 0.25f && f2.sqrMagnitude > 1e-4f && Vector3.Dot(bodyFwd, f2.normalized) < -0.20f)
+                            {
+                                Vector3 perp = Vector3.Cross(Vector3.up, line.normalized).normalized;
+                                viewFront = perp;
+                                azimuthDeg = 14f;
+                            }
+                            else
+                            {
+                                Vector3 avgF = bodyFwd + (f2.sqrMagnitude > 1e-4f ? f2.normalized : bodyFwd);
+                                viewFront = avgF.sqrMagnitude > 1e-4f ? avgF.normalized : bodyFwd;
+                                azimuthDeg = 16f;
+                            }
+                        }
+                        float fullH = Mathf.Max(charH, comb.size.y);
+                        float horiz = Mathf.Max(comb.size.x, comb.size.z);
+                        lookTarget = new Vector3(comb.center.x, comb.min.y + fullH * 0.52f, comb.center.z);
+                        elevationDeg = 7f;
+                        fov = 34f;
+                        dist = Mathf.Clamp(Mathf.Max(fullH * 2.28f, horiz * 2.05f), 36f, 68f);
+                    }
+                    else
+                    {
+                        lookTarget = new Vector3(cb.center.x, cb.min.y + charH * 0.53f, cb.center.z);
+                        viewFront = bodyFwd;
+                        azimuthDeg = 14f;
+                        elevationDeg = 6f;
+                        fov = 34f;
+                        dist = Mathf.Clamp(charH * 2.25f, 35f, 54f);
+                    }
+                    break;
+                }
+            }
+
+            Vector3 camPos = ComputeOrbitPosition(lookTarget, viewFront, azimuthDeg, elevationDeg, dist);
+
+            // Keep camera inside walls if an indoor map is loaded
+            int loadedMapNo = studio.sceneInfo != null
+                ? StudioReflect.GetMember<int>(studio.sceneInfo, "map", StudioReflect.GetMember<int>(studio.sceneInfo, "mapNo", -1))
+                : -1;
+            if (loadedMapNo >= 0)
+            {
+                camPos = ClampInsideRoom(lookTarget, camPos, ignoreSet);
+                float actualD = Vector3.Distance(camPos, lookTarget);
+                fov = ComputeCompensatedFov(fov, dist, actualD, 52f);
+            }
+
+            // Shift subject slightly into the open right viewport area when PoseAlive Studio is open on the left!
+            if (TryGetPoseAliveLeftWindowOverlap(out float leftCover))
+            {
+                var cam = Camera.main;
+                float aspect = cam != null ? Mathf.Max(0.8f, cam.aspect) : (16f / 9f);
+                float actualDist = Mathf.Max(1.0f, Vector3.Distance(camPos, lookTarget));
+                float visH = 2f * actualDist * Mathf.Tan(fov * 0.5f * Mathf.Deg2Rad);
+                float visW = visH * aspect;
+
+                Vector3 camFwd = (lookTarget - camPos).normalized;
+                Vector3 camRight = Vector3.Cross(Vector3.up, camFwd);
+                if (camRight.sqrMagnitude > 1e-4f)
+                {
+                    camRight.Normalize();
+                    // Shifting target toward camera-left places the character cleanly toward the right open space!
+                    float shift = leftCover * 0.36f * visW;
+                    lookTarget -= camRight * shift;
+                    camPos -= camRight * shift;
+                }
+            }
+
+            BeginLiveCameraGlide(camPos, lookTarget, fov, glideDuration);
+            return true;
         }
     }
 }
