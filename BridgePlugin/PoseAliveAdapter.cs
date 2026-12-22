@@ -120,10 +120,32 @@ namespace HS2_Studio_MCP
             float extraYaw = StudioReflect.GetFloat(req, "extraYawDeg", 0f);
             bool createMount = StudioReflect.GetBool(req, "createFollowMount", false);
 
+            Transform srcRootTr = src.Char?.guideObject?.transformTarget;
+            float preAlignWorldY = srcRootTr != null ? srcRootTr.position.y : 0f;
+            bool preserveGroundedY = srcRootTr != null
+                && Mathf.Abs(heightCm) < 0.01f
+                && preset != BodyAlignPreset.SnapOntoProp
+                && preset != BodyAlignPreset.LapFacingPartner
+                && preset != BodyAlignPreset.LapFacingAway;
+
             ActorArbitrator.ClaimBodyForPoseAlive(srcKey, claimFace: false, $"align:{preset}");
             bool ok = PoseAliveStudio.Plugin.MountEngine.ApplyAlignmentPreset(
                 src, tgtActor, tgtProp, preset, distCm, heightCm, sideCm, extraYaw, createMount, out string status);
 
+            // v0.5.1: Preserve source actor's own grounded Y (prevents high-heeled/flat-shoe mismatch from floating or sinking!)
+            if (ok && preserveGroundedY && src.Char?.guideObject?.changeAmount != null)
+            {
+                Vector3 wp = srcRootTr.position;
+                if (Mathf.Abs(wp.y - preAlignWorldY) > 0.005f)
+                {
+                    wp.y = preAlignWorldY;
+                    srcRootTr.position = wp;
+                    Transform pTr = srcRootTr.parent;
+                    src.Char.guideObject.changeAmount.pos = pTr != null ? pTr.InverseTransformPoint(wp) : wp;
+                }
+            }
+
+            Vector3 finalPos = srcRootTr != null ? srcRootTr.position : Vector3.zero;
             SpatialWorldService.InvalidateCache();
             return new Dictionary<string, object>
             {
@@ -132,6 +154,8 @@ namespace HS2_Studio_MCP
                 { "targetKey", tgtKey },
                 { "preset", preset.ToString() },
                 { "createFollowMount", createMount },
+                { "preservedGroundedY", preserveGroundedY },
+                { "sourceRootPos", new object[] { Math.Round(finalPos.x, 3), Math.Round(finalPos.y, 3), Math.Round(finalPos.z, 3) } },
                 { "status", status }
             };
         }
@@ -589,22 +613,37 @@ namespace HS2_Studio_MCP
 
             var edits = new Dictionary<string, Vector3>(StringComparer.OrdinalIgnoreCase);
 
-            // Built-in natural organic posture presets (kills rigid mannequin A-pose!)
+            // v0.5.1: Optional reset_anchor preset restores the character cleanly to their PoseSculptor working anchor
+            if (string.Equals(preset, "reset_anchor", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(preset, "resetanchor", StringComparison.OrdinalIgnoreCase))
+            {
+                PoseAliveStudio.Plugin.Sculptor.ResetMacrosToAnchor(actor, out string resetStatus);
+                SpatialWorldService.InvalidateCache();
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "actorKey", actorKey },
+                    { "preset", "reset_anchor" },
+                    { "status", resetStatus }
+                };
+            }
+
+            // Built-in natural organic posture presets (v0.5.1: strictly HS2 local axes — ArmUp00 X=twist kept 0 to prevent elbow/sleeve twist!)
             switch (preset.ToLowerInvariant())
             {
                 case "relaxedstand":
                 case "relaxed_stand":
-                    edits["Kosi01"] = new Vector3(0f, -4f, 2.5f);
-                    edits["Spine01"] = new Vector3(2f, 3f, -2f);
-                    edits["Spine02"] = new Vector3(2f, 2f, -1.5f);
-                    edits["Shoulder_L"] = new Vector3(0f, 0f, -5f);
-                    edits["Shoulder_R"] = new Vector3(0f, 0f, 5f);
-                    edits["ArmUp00_L"] = new Vector3(6f, 4f, 16f);
-                    edits["ArmUp00_R"] = new Vector3(6f, -4f, -16f);
-                    edits["ArmLow01_L"] = new Vector3(0f, 16f, 0f);
-                    edits["ArmLow01_R"] = new Vector3(0f, -16f, 0f);
-                    edits["Neck"] = new Vector3(2f, 3f, 2f);
-                    edits["Head"] = new Vector3(2f, 4f, 3f);
+                    edits["Kosi01"] = new Vector3(0f, -3f, 2f);
+                    edits["Spine01"] = new Vector3(1.5f, 2.5f, -1.5f);
+                    edits["Spine02"] = new Vector3(1.5f, 1.5f, -1f);
+                    edits["Shoulder_L"] = new Vector3(0f, 0f, -3f);
+                    edits["Shoulder_R"] = new Vector3(0f, 0f, 3f);
+                    edits["ArmUp00_L"] = new Vector3(0f, 4f, 8f);
+                    edits["ArmUp00_R"] = new Vector3(0f, -4f, -8f);
+                    edits["ArmLow01_L"] = new Vector3(0f, 12f, 0f);
+                    edits["ArmLow01_R"] = new Vector3(0f, -12f, 0f);
+                    edits["Neck"] = new Vector3(1.5f, 2f, 1.5f);
+                    edits["Head"] = new Vector3(1.5f, 3f, 2f);
                     break;
 
                 case "contrappostoleft":
@@ -613,12 +652,12 @@ namespace HS2_Studio_MCP
                     edits["Spine01"] = new Vector3(-2f, 5f, -4f);
                     edits["Spine02"] = new Vector3(2f, 4f, -3f);
                     edits["Spine03"] = new Vector3(1f, 2f, -2f);
-                    edits["Shoulder_L"] = new Vector3(0f, 0f, -6f);
-                    edits["Shoulder_R"] = new Vector3(0f, 0f, 4f);
-                    edits["ArmUp00_L"] = new Vector3(8f, 8f, 18f);
-                    edits["ArmUp00_R"] = new Vector3(4f, -6f, -14f);
-                    edits["ArmLow01_L"] = new Vector3(0f, 24f, 0f);
-                    edits["ArmLow01_R"] = new Vector3(0f, -18f, 0f);
+                    edits["Shoulder_L"] = new Vector3(0f, 0f, -5f);
+                    edits["Shoulder_R"] = new Vector3(0f, 0f, 3f);
+                    edits["ArmUp00_L"] = new Vector3(0f, 8f, 10f);
+                    edits["ArmUp00_R"] = new Vector3(0f, -6f, -8f);
+                    edits["ArmLow01_L"] = new Vector3(0f, 18f, 0f);
+                    edits["ArmLow01_R"] = new Vector3(0f, -14f, 0f);
                     edits["LegUp00_L"] = new Vector3(-5f, -4f, -4f);
                     edits["LegLow01_L"] = new Vector3(10f, 0f, 0f);
                     edits["Head"] = new Vector3(3f, -6f, 4f);
@@ -630,12 +669,12 @@ namespace HS2_Studio_MCP
                     edits["Spine01"] = new Vector3(-2f, -5f, 4f);
                     edits["Spine02"] = new Vector3(2f, -4f, 3f);
                     edits["Spine03"] = new Vector3(1f, -2f, 2f);
-                    edits["Shoulder_L"] = new Vector3(0f, 0f, -4f);
-                    edits["Shoulder_R"] = new Vector3(0f, 0f, 6f);
-                    edits["ArmUp00_L"] = new Vector3(4f, 6f, 14f);
-                    edits["ArmUp00_R"] = new Vector3(8f, -8f, -18f);
-                    edits["ArmLow01_L"] = new Vector3(0f, 18f, 0f);
-                    edits["ArmLow01_R"] = new Vector3(0f, -24f, 0f);
+                    edits["Shoulder_L"] = new Vector3(0f, 0f, -3f);
+                    edits["Shoulder_R"] = new Vector3(0f, 0f, 5f);
+                    edits["ArmUp00_L"] = new Vector3(0f, 6f, 8f);
+                    edits["ArmUp00_R"] = new Vector3(0f, -8f, -10f);
+                    edits["ArmLow01_L"] = new Vector3(0f, 14f, 0f);
+                    edits["ArmLow01_R"] = new Vector3(0f, -18f, 0f);
                     edits["LegUp00_R"] = new Vector3(-5f, 4f, 4f);
                     edits["LegLow01_R"] = new Vector3(10f, 0f, 0f);
                     edits["Head"] = new Vector3(3f, 6f, -4f);
@@ -654,12 +693,12 @@ namespace HS2_Studio_MCP
                 case "shy_posture":
                     edits["Spine01"] = new Vector3(4f, -4f, 2f);
                     edits["Spine02"] = new Vector3(4f, -3f, 2f);
-                    edits["Shoulder_L"] = new Vector3(4f, 6f, -4f);
-                    edits["Shoulder_R"] = new Vector3(4f, -6f, 4f);
-                    edits["ArmUp00_L"] = new Vector3(22f, 18f, 20f);
-                    edits["ArmUp00_R"] = new Vector3(22f, -18f, -20f);
-                    edits["ArmLow01_L"] = new Vector3(0f, 42f, 10f);
-                    edits["ArmLow01_R"] = new Vector3(0f, -42f, -10f);
+                    edits["Shoulder_L"] = new Vector3(0f, 6f, -4f);
+                    edits["Shoulder_R"] = new Vector3(0f, -6f, 4f);
+                    edits["ArmUp00_L"] = new Vector3(0f, 22f, 12f);
+                    edits["ArmUp00_R"] = new Vector3(0f, -22f, -12f);
+                    edits["ArmLow01_L"] = new Vector3(0f, 38f, 0f);
+                    edits["ArmLow01_R"] = new Vector3(0f, -38f, 0f);
                     edits["Neck"] = new Vector3(6f, -5f, 3f);
                     edits["Head"] = new Vector3(8f, -8f, 5f);
                     break;
@@ -668,12 +707,12 @@ namespace HS2_Studio_MCP
                 case "warm_open_welcome":
                     edits["Spine01"] = new Vector3(-2f, 3f, -2f);
                     edits["Spine02"] = new Vector3(-2f, 2f, -1f);
-                    edits["Shoulder_L"] = new Vector3(-2f, -4f, -5f);
-                    edits["Shoulder_R"] = new Vector3(-2f, 4f, 5f);
-                    edits["ArmUp00_L"] = new Vector3(14f, -8f, 26f);
-                    edits["ArmUp00_R"] = new Vector3(14f, 8f, -26f);
-                    edits["ArmLow01_L"] = new Vector3(0f, 34f, 0f);
-                    edits["ArmLow01_R"] = new Vector3(0f, -34f, 0f);
+                    edits["Shoulder_L"] = new Vector3(0f, -4f, -4f);
+                    edits["Shoulder_R"] = new Vector3(0f, 4f, 4f);
+                    edits["ArmUp00_L"] = new Vector3(0f, 12f, -16f);
+                    edits["ArmUp00_R"] = new Vector3(0f, -12f, 16f);
+                    edits["ArmLow01_L"] = new Vector3(0f, 28f, 0f);
+                    edits["ArmLow01_R"] = new Vector3(0f, -28f, 0f);
                     edits["Head"] = new Vector3(-2f, 2f, -4f);
                     break;
             }
@@ -702,16 +741,19 @@ namespace HS2_Studio_MCP
             {
                 if (cachedRig.FkByNorm.TryGetValue(kv.Key, out var boneHandle) && boneHandle?.GuideObject?.changeAmount != null)
                 {
+                    Quaternion nextQ;
                     if (relative)
                     {
                         Quaternion curQ = Quaternion.Euler(boneHandle.GuideObject.changeAmount.rot);
-                        Quaternion nextQ = curQ * Quaternion.Euler(kv.Value);
-                        boneHandle.GuideObject.changeAmount.rot = nextQ.eulerAngles;
+                        nextQ = curQ * Quaternion.Euler(kv.Value);
                     }
                     else
                     {
-                        boneHandle.GuideObject.changeAmount.rot = kv.Value;
+                        nextQ = Quaternion.Euler(kv.Value);
                     }
+                    boneHandle.GuideObject.changeAmount.rot = nextQ.eulerAngles;
+                    if (boneHandle.Transform != null)
+                        boneHandle.Transform.localRotation = nextQ;
                     applied.Add(kv.Key);
                 }
                 else
@@ -731,7 +773,8 @@ namespace HS2_Studio_MCP
                 { "relative", relative },
                 { "appliedCount", applied.Count },
                 { "appliedBones", applied },
-                { "missedBones", missed }
+                { "missedBones", missed },
+                { "axisGuide", "ArmUp00_L:[X=twist,Y=+fwd,Z=-raise] ArmUp00_R:[X=twist,Y=-fwd,Z=+raise] ArmLow01_L/R:[X=+/-roll,Y=+/-bend,Z=0] Spine/Neck/Head:[X=pitch,Y=yaw,Z=roll]" }
             };
         }
 
@@ -867,6 +910,7 @@ namespace HS2_Studio_MCP
 
             ActorArbitrator.ClaimBodyForPoseAlive(actorKey, claimFace: false, "init_natural_pose_fk");
             PoseAliveStudio.Plugin.Rig.EnablePureFk(actor, out status, preserveLivePose: true);
+            PoseAliveStudio.Plugin.Sculptor?.CaptureOrRefreshAnchor(actor, out _);
             return true;
         }
 
@@ -1074,6 +1118,7 @@ namespace HS2_Studio_MCP
                 { "savedPath", savedPath },
                 { "importMode", importMode },
                 { "assignedRoles", assignedRoles },
+                { "bodyProfiles", CollectBodyProfiles(bridge) },
                 { "keyPoseCount", motion != null ? motion.PoseCount : 0 },
                 { "motionDurationSec", motion != null ? Math.Round(motion.TotalDuration, 3) : 0.0 },
                 { "timelineBakeStarted", timelineBakeStarted },
@@ -1149,8 +1194,27 @@ namespace HS2_Studio_MCP
                 { "isMultiActorActive", bridge.IsMultiActorActive },
                 { "activeActorKey", bridge.ActiveActorKey },
                 { "previewFrameIndex", bridge.PreviewFrameIndex },
-                { "activeClipName", bridge.ActiveClip != null ? bridge.ActiveClip.Name : "" }
+                { "activeClipName", bridge.ActiveClip != null ? bridge.ActiveClip.Name : "" },
+                { "bodyProfiles", CollectBodyProfiles(bridge) }
             };
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static Dictionary<string, object> CollectBodyProfiles(PoseBridgeImporter bridge)
+        {
+            var map = new Dictionary<string, object>();
+            if (bridge == null) return map;
+            var rig = PoseAliveStudio.Plugin.Rig;
+            if (rig == null) return map;
+            for (int i = 0; i < rig.Actors.Count; i++)
+            {
+                var a = rig.Actors[i];
+                if (a == null) continue;
+                string summary = bridge.GetBodyProfileSummary(a.ObjectKey);
+                if (!string.IsNullOrEmpty(summary))
+                    map[$"{a.ObjectKey}:{a.Name}"] = summary;
+            }
+            return map;
         }
 
     }
