@@ -22,7 +22,7 @@ namespace HS2_Studio_MCP
     {
         public const string PluginGuid = "com.hs2.studio.mcp";
         public const string PluginName = "HS2 Studio MCP Director";
-        public const string PluginVersion = "0.5.4";
+        public const string PluginVersion = "0.5.5";
         public const int Port = 9895;
 
         internal static Plugin Instance { get; private set; }

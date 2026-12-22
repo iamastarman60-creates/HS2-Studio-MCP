@@ -729,6 +729,17 @@ namespace HS2_Studio_MCP
         private static bool _guidesHiddenByMcp = false;
         private static readonly List<Renderer> _hiddenGuideRenderers = new List<Renderer>();
 
+        private static bool IsLikelyFkOrGuideLine(Transform tr)
+        {
+            for (Transform cur = tr; cur != null; cur = cur.parent)
+            {
+                string n = (cur.name ?? string.Empty).ToLowerInvariant();
+                if (n.Contains("guide") || n.Contains("fk") || n.Contains("bone") || n.Contains("gizmo") || n.Contains("line") || n.Contains("axis"))
+                    return true;
+            }
+            return false;
+        }
+
         public static Dictionary<string, object> SetViewportGuidesVisible(bool visible)
         {
             var studio = global::Studio.Studio.Instance;
@@ -765,14 +776,15 @@ namespace HS2_Studio_MCP
             // 2. Also directly hide/restore all active Guide/Gizmo 3D sphere/axis renderers (FK/IK balls, light icons)
             if (!visible)
             {
-                _hiddenGuideRenderers.Clear();
                 foreach (var r in UnityEngine.Object.FindObjectsOfType<Renderer>())
                 {
                     if (r == null || !r.enabled || !r.gameObject.activeInHierarchy) continue;
-                    if (SpatialWorldService.IsGuideOrUiObject(r.transform))
+                    bool isFkLine = r is LineRenderer && IsLikelyFkOrGuideLine(r.transform);
+                    if (SpatialWorldService.IsGuideOrUiObject(r.transform) || isFkLine)
                     {
                         r.enabled = false;
-                        _hiddenGuideRenderers.Add(r);
+                        if (!_hiddenGuideRenderers.Contains(r))
+                            _hiddenGuideRenderers.Add(r);
                         toggledRenderers++;
                     }
                 }
@@ -1361,16 +1373,22 @@ namespace HS2_Studio_MCP
                         lookTarget = new Vector3(comb.center.x, comb.min.y + fullH * 0.52f, comb.center.z);
                         elevationDeg = 7f;
                         fov = 34f;
-                        dist = Mathf.Clamp(Mathf.Max(fullH * 2.28f, horiz * 2.05f), 36f, 68f);
+                        dist = Mathf.Clamp(Mathf.Max(fullH * 2.42f, horiz * 2.25f), 38f, 74f);
                     }
                     else
                     {
-                        lookTarget = new Vector3(cb.center.x, cb.min.y + charH * 0.53f, cb.center.z);
+                        bool isInverted = primaryChar.guideObject != null && primaryChar.guideObject.transformTarget != null &&
+                                          primaryChar.guideObject.transformTarget.up.y < -0.30f;
+                        lookTarget = isInverted
+                            ? new Vector3(cb.center.x, cb.center.y, cb.center.z)
+                            : new Vector3(cb.center.x, cb.min.y + charH * 0.53f, cb.center.z);
                         viewFront = bodyFwd;
                         azimuthDeg = 14f;
-                        elevationDeg = 6f;
+                        elevationDeg = isInverted ? 4f : 6f;
                         fov = 34f;
-                        dist = Mathf.Clamp(charH * 2.25f, 35f, 54f);
+                        dist = isInverted
+                            ? Mathf.Clamp(charH * 2.60f, 40f, 62f)
+                            : Mathf.Clamp(charH * 2.35f, 36f, 56f);
                     }
                     break;
                 }
@@ -1389,9 +1407,16 @@ namespace HS2_Studio_MCP
                 fov = ComputeCompensatedFov(fov, dist, actualD, 52f);
             }
 
-            // Shift subject slightly into the open right viewport area when PoseAlive Studio is open on the left!
+            // Shift subject cleanly into the open right viewport area when PoseAlive Studio is open on the left!
             if (TryGetPoseAliveLeftWindowOverlap(out float leftCover))
             {
+                if (mode == LiveCamFocusMode.FullBody || mode == LiveCamFocusMode.PropFull)
+                {
+                    Vector3 pullDir = (camPos - lookTarget);
+                    if (pullDir.sqrMagnitude > 0.01f)
+                        camPos = lookTarget + pullDir * 1.12f;
+                }
+
                 var cam = Camera.main;
                 float aspect = cam != null ? Mathf.Max(0.8f, cam.aspect) : (16f / 9f);
                 float actualDist = Mathf.Max(1.0f, Vector3.Distance(camPos, lookTarget));
@@ -1403,8 +1428,8 @@ namespace HS2_Studio_MCP
                 if (camRight.sqrMagnitude > 1e-4f)
                 {
                     camRight.Normalize();
-                    // Shifting target toward camera-left places the character cleanly toward the right open space!
-                    float shift = leftCover * 0.36f * visW;
+                    // Shifting target toward camera-left places both actors cleanly in the open right viewport!
+                    float shift = leftCover * 0.44f * visW;
                     lookTarget -= camRight * shift;
                     camPos -= camRight * shift;
                 }

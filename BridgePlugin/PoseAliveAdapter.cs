@@ -67,6 +67,10 @@ namespace HS2_Studio_MCP
                 {
                     { "objectKey", a.ObjectKey },
                     { "name", a.Name },
+                    { "fkEnabled", a.FkEnabled },
+                    { "ikEnabled", a.IkEnabled },
+                    { "bodyFkEnabled", a.BodyFkEnabled },
+                    { "modeLabel", a.ModeLabel },
                     { "hasActivePins", pins != null && pins.HasActivePinsForActor(a.ObjectKey) },
                     { "isAlive", life != null && life.IsActorAlive(a.ObjectKey) }
                 });
