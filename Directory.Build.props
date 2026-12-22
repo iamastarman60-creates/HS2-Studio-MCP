@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <HS2Dir>H:\[ScrewThisNoise]_HoneySelect_2_DX_BetterRepack_R17</HS2Dir>
+    <Deploy>true</Deploy>
+  </PropertyGroup>
+</Project>
