@@ -735,8 +735,13 @@ namespace HS2_Studio_MCP
                 }
             }
 
+            bool isHybrid = actor.IkEnabled && !actor.BodyFkEnabled;
+            PinnedLimbMask pinnedMask = isHybrid ? rig.GetActorPinnedMask(actor.ObjectKey) : PinnedLimbMask.None;
+
             var applied = new List<object>();
             var missed = new List<object>();
+            var editedQuats = new Dictionary<string, Quaternion>(StringComparer.OrdinalIgnoreCase);
+
             foreach (var kv in edits)
             {
                 if (cachedRig.FkByNorm.TryGetValue(kv.Key, out var boneHandle) && boneHandle?.GuideObject?.changeAmount != null)
@@ -744,7 +749,12 @@ namespace HS2_Studio_MCP
                     Quaternion nextQ;
                     if (relative)
                     {
-                        Quaternion curQ = Quaternion.Euler(boneHandle.GuideObject.changeAmount.rot);
+                        // D-09 Fix: in Hybrid IK, read live Transform.localRotation for body bones (changeAmount may be stale while BodyFK is off)
+                        bool readLiveTransform = isHybrid && boneHandle.Transform != null &&
+                            (RigController.IsHybridPostIkBodyBone(boneHandle.NormalizedName) || RigController.IsPelvisRootBone(boneHandle.NormalizedName));
+                        Quaternion curQ = readLiveTransform
+                            ? boneHandle.Transform.localRotation
+                            : Quaternion.Euler(boneHandle.GuideObject.changeAmount.rot);
                         nextQ = curQ * Quaternion.Euler(kv.Value);
                     }
                     else
@@ -754,12 +764,59 @@ namespace HS2_Studio_MCP
                     boneHandle.GuideObject.changeAmount.rot = nextQ.eulerAngles;
                     if (boneHandle.Transform != null)
                         boneHandle.Transform.localRotation = nextQ;
+                    editedQuats[boneHandle.NormalizedName] = nextQ;
                     applied.Add(kv.Key);
                 }
                 else
                 {
                     missed.Add(kv.Key);
                 }
+            }
+
+            // D-09 Fix: when actor is in Hybrid FK+IK (e.g. feet pinned), register spine/pelvis/unpinned-limb
+            // rotations via SetHybridBoneOverrides so FinalIK does NOT overwrite sculpted torso leans!
+            if (isHybrid && applied.Count > 0)
+            {
+                bool spineMustBePreIk = rig.IsRigidShoulderDriveEnabled(actor.ObjectKey) ||
+                    (pinnedMask & (PinnedLimbMask.LeftArm | PinnedLimbMask.RightArm | PinnedLimbMask.UpperBody)) != 0;
+                var preIkMap = new Dictionary<string, Quaternion>(StringComparer.OrdinalIgnoreCase);
+                var postIkMap = new Dictionary<string, Quaternion>(StringComparer.OrdinalIgnoreCase);
+
+                for (int i = 0; i < cachedRig.FkBones.Count; i++)
+                {
+                    var b = cachedRig.FkBones[i];
+                    if (RigController.IsBoneInPinnedLimb(b.NormalizedName, pinnedMask))
+                        continue;
+
+                    Quaternion q;
+                    if (editedQuats.TryGetValue(b.NormalizedName, out Quaternion eq))
+                        q = eq;
+                    else if (b.Transform != null)
+                        q = b.Transform.localRotation;
+                    else if (b.GuideObject?.changeAmount != null)
+                        q = Quaternion.Euler(b.GuideObject.changeAmount.rot);
+                    else
+                        continue;
+
+                    if (RigController.IsPelvisRootBone(b.NormalizedName))
+                        preIkMap[b.NormalizedName] = q;
+                    else if (RigController.IsHybridPostIkBodyBone(b.NormalizedName))
+                    {
+                        if (spineMustBePreIk && b.NormalizedName.StartsWith("Spine", StringComparison.OrdinalIgnoreCase))
+                            preIkMap[b.NormalizedName] = q;
+                        else
+                            postIkMap[b.NormalizedName] = q;
+                    }
+                }
+
+                rig.SetHybridBoneOverrides(actor, preIkMap, postIkMap);
+            }
+
+            // Keep Procedural Life idle anchor synced when sculpting while Life is ON
+            if (PoseAliveStudio.Plugin.Life != null && PoseAliveStudio.Plugin.Life.MasterEnabled &&
+                !(PoseAliveStudio.Plugin.Motion != null && PoseAliveStudio.Plugin.Motion.IsPlaying))
+            {
+                PoseAliveStudio.Plugin.Life.RefreshAnchorForActor(actor);
             }
 
             ActorArbitrator.ClaimBodyForPoseAlive(actorKey, claimFace: false, $"sculpt_pose:{(string.IsNullOrEmpty(preset) ? "custom" : preset)}");
@@ -885,6 +942,8 @@ namespace HS2_Studio_MCP
 
                 if (entry == null) return false;
 
+                // Ensure Animator is unfrozen before settling the base standing idle clip
+                SetCharacterAnimatorSpeed(chara, 1.0f);
                 ActorArbitrator.ClaimBodyForAutomaticStudio(actorKey, isAnimClip: true, $"init_natural_pose:{entry.Name}");
                 bool ok = AutomaticStudio.Plugin.Animations.PlayAnimation(chara, entry, 1.0f, true, out _, out _);
                 if (ok)
@@ -910,8 +969,29 @@ namespace HS2_Studio_MCP
 
             ActorArbitrator.ClaimBodyForPoseAlive(actorKey, claimFace: false, "init_natural_pose_fk");
             PoseAliveStudio.Plugin.Rig.EnablePureFk(actor, out status, preserveLivePose: true);
+            // D-02 Fix: freeze underlying Neutral idle Animator speed to 0 so background idle root-sway
+            // never drifts character coordinates after Pure FK conversion!
+            SetCharacterAnimatorSpeed(actor.Char, 0f);
             PoseAliveStudio.Plugin.Sculptor?.CaptureOrRefreshAnchor(actor, out _);
             return true;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void SetCharacterAnimatorSpeed(global::Studio.OCIChar chara, float speed)
+        {
+            if (chara == null) return;
+            try
+            {
+                PoseAliveStudio.Core.StudioReflect.SetMember(chara, "animeSpeed", speed);
+                if (chara.oiCharInfo != null)
+                    PoseAliveStudio.Core.StudioReflect.SetMember(chara.oiCharInfo, "animeSpeed", speed);
+                if (chara.charInfo != null)
+                {
+                    var animBody = PoseAliveStudio.Core.StudioReflect.GetMember<Animator>(chara.charInfo, "animBody", null);
+                    if (animBody != null) animBody.speed = speed;
+                }
+            }
+            catch { }
         }
 
 
