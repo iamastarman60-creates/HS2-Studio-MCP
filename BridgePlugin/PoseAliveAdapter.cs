@@ -1307,7 +1307,8 @@ namespace HS2_Studio_MCP
 
         // ===================================================================== LIVE UI SHOWCASE, SMOOTH SLIDER GLIDE & AUTO-ZOOM COROUTINES (v0.5.3)
 
-        private const float DefaultLiveGlideSec = 0.34f;
+        private static float GetLiveGlideSec() => CameraCaptureService.IsLiveSlowDemoPace() ? 0.85f : 0.34f;
+        private static float GetLivePostHoldSec() => CameraCaptureService.IsLiveSlowDemoPace() ? 0.65f : 0.14f;
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static void NotifyLiveUi(
@@ -1367,13 +1368,15 @@ namespace HS2_Studio_MCP
             if (!CameraCaptureService.IsLiveUiFollowEnabled() && !CameraCaptureService.IsLiveAutoZoomEnabled())
                 yield break;
 
+            bool slow = CameraCaptureService.IsLiveSlowDemoPace();
+            float minHold = slow ? 0.65f : 0.14f;
+            float cap = slow ? Mathf.Clamp(Mathf.Max(maxSec, 0.85f), 0.35f, 1.40f) : Mathf.Clamp(maxSec, 0.08f, 0.85f);
             float elapsed = 0f;
-            float cap = Mathf.Clamp(maxSec, 0.08f, 0.85f);
             while (elapsed < cap)
             {
                 yield return null;
                 elapsed += Mathf.Min(Time.unscaledDeltaTime, 0.05f);
-                if (!CameraCaptureService.IsLiveCameraGliding && elapsed >= 0.14f)
+                if (!CameraCaptureService.IsLiveCameraGliding && elapsed >= minHold)
                     break;
             }
         }
@@ -1397,6 +1400,15 @@ namespace HS2_Studio_MCP
             string presetLow = preset.ToLowerInvariant();
             bool liveOn = CameraCaptureService.IsLiveUiFollowEnabled();
             bool zoomOn = CameraCaptureService.IsLiveAutoZoomEnabled();
+
+            // 0) Universal Live UI Driver (`preset="ui:slider:<id>:<val>"` or `preset="ui:<group>:<action>..."`)
+            if (presetLow.StartsWith("ui:", StringComparison.Ordinal))
+            {
+                var uiRes = new Dictionary<string, object>();
+                yield return ExecuteUniversalUiCommandCoroutine(actor, preset.Substring(3), liveOn, zoomOn, r => uiRes = r);
+                onDone?.Invoke(uiRes);
+                yield break;
+            }
 
             // 1) Special PoseAlive Studio UI-level presets (Full Reset, 3D Orient, Assist Modes, Extreme ROM, Symmetry)
             if (TryHandleExtendedUiSculptPreset(actor, presetLow, liveOn, zoomOn, out var extRes, out float extGlideSec))
@@ -1499,7 +1511,7 @@ namespace HS2_Studio_MCP
             var targetMacros = CaptureMacroUiSnapshot(macros);
             ProjectBoneEditsIntoMacroSnapshot(targetMacros, edits, relative);
 
-            float glideDur = (liveOn || zoomOn) ? DefaultLiveGlideSec : 0f;
+            float glideDur = (liveOn || zoomOn) ? GetLiveGlideSec() : 0f;
             float elapsed = 0f;
             int stepGuard = 0;
 
@@ -1523,7 +1535,7 @@ namespace HS2_Studio_MCP
                 if (isHybrid && applied.Count > 0)
                     CommitHybridOverridesFromEdited(rig, actor, cachedRig, pinnedMask, stepQuats);
 
-                if (rawT >= 1f || ++stepGuard > 60)
+                if (rawT >= 1f || ++stepGuard > 150)
                     break;
 
                 yield return null;
@@ -1593,10 +1605,10 @@ namespace HS2_Studio_MCP
 
             if (liveOn || zoomOn)
             {
-                float dur = 0.32f;
+                float dur = GetLiveGlideSec();
                 float elapsed = 0f;
                 int guard = 0;
-                while (elapsed < dur && ++guard <= 50)
+                while (elapsed < dur && ++guard <= 140)
                 {
                     float t = Mathf.Clamp01(elapsed / dur);
                     float u = t * t * (3f - 2f * t);
@@ -1609,6 +1621,7 @@ namespace HS2_Studio_MCP
                 if (side == HandSide.Both || side == HandSide.Left) m.LeftHand.CopyFrom(targetL);
                 if (side == HandSide.Both || side == HandSide.Right) m.RightHand.CopyFrom(targetR);
                 sculptor.ApplyFingerState(actor, side, out _);
+                yield return WaitForLiveShowcaseGlide(GetLivePostHoldSec());
             }
 
             onDone?.Invoke(new Dictionary<string, object>
@@ -1658,10 +1671,10 @@ namespace HS2_Studio_MCP
             if (liveOn || zoomOn)
             {
                 var liveFace = sculptor.GetFaceState(actor, refreshFromStudio: false);
-                float dur = 0.32f;
+                float dur = GetLiveGlideSec();
                 float elapsed = 0f;
                 int guard = 0;
-                while (elapsed < dur && ++guard <= 50)
+                while (elapsed < dur && ++guard <= 140)
                 {
                     float t = Mathf.Clamp01(elapsed / dur);
                     float u = t * t * (3f - 2f * t);
@@ -1679,6 +1692,7 @@ namespace HS2_Studio_MCP
                     elapsed += Mathf.Min(Time.unscaledDeltaTime, 0.05f);
                 }
                 sculptor.ApplyFacePreset(actor, preset, out finalStatus);
+                yield return WaitForLiveShowcaseGlide(GetLivePostHoldSec());
             }
 
             onDone?.Invoke(new Dictionary<string, object>
@@ -2574,7 +2588,7 @@ namespace HS2_Studio_MCP
             Vector3 startSteer = ikSteerTarget.HasValue ? pins.GetLimbSteerOffsetCm(actor, ikSteerLimb) : Vector3.zero;
             float startRoll = footRollTarget.HasValue ? pins.GetFootRollDeg(key, footRollLimb) : 0f;
 
-            float dur = (liveOn || zoomOn) ? DefaultLiveGlideSec : 0f;
+            float dur = (liveOn || zoomOn) ? GetLiveGlideSec() : 0f;
             float elapsed = 0f;
             int guard = 0;
 
@@ -2592,7 +2606,7 @@ namespace HS2_Studio_MCP
                 if (footRollTarget.HasValue)
                     pins.SetFootRollDeg(actor, footRollLimb, Mathf.Lerp(startRoll, footRollTarget.Value, u), out _);
 
-                if (rawT >= 1f || ++guard > 60) break;
+                if (rawT >= 1f || ++guard > 150) break;
                 yield return null;
                 elapsed += Mathf.Min(Time.unscaledDeltaTime, 0.05f);
             }
@@ -2611,6 +2625,99 @@ namespace HS2_Studio_MCP
                 { "appliedMacros", applied },
                 { "liveUiSection", uiSec },
                 { "cameraFocus", camMode.ToString() }
+            });
+        }
+
+        // ---- Universal Live UI Driver Coroutine (drives EVERY button, toggle, drawer & 98 sliders slowly!) ----
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static System.Collections.IEnumerator ExecuteUniversalUiCommandCoroutine(
+            SceneActorEntry actor,
+            string rawCmd,
+            bool liveOn,
+            bool zoomOn,
+            Action<Dictionary<string, object>> onDone)
+        {
+            var win = PoseAliveStudio.Plugin.Window;
+            if (win == null)
+            {
+                onDone?.Invoke(new Dictionary<string, object> { { "ok", false }, { "error", "PoseAlive MainWindow not initialized." } });
+                yield break;
+            }
+
+            string trimmed = (rawCmd ?? string.Empty).Trim();
+            int actorKey = actor != null ? actor.ObjectKey : -1;
+
+            // Smooth slider glide syntax: ui:slider:<sliderId>:<targetValue>
+            if (trimmed.StartsWith("slider:", StringComparison.OrdinalIgnoreCase))
+            {
+                string[] sp = trimmed.Split(':');
+                if (sp.Length < 3 || !float.TryParse(sp[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float targetVal))
+                {
+                    onDone?.Invoke(new Dictionary<string, object> { { "ok", false }, { "error", "Usage: preset='ui:slider:<sliderId>:<floatValue>'" } });
+                    yield break;
+                }
+                string sliderId = sp[1].Trim();
+                if (!win.TryGetLiveSliderMeta(sliderId, actor, out float startVal, out string camModeStr, out string camHint))
+                {
+                    onDone?.Invoke(new Dictionary<string, object> { { "ok", false }, { "error", $"Slider '{sliderId}' not found or has no active target." } });
+                    yield break;
+                }
+
+                // Focus UI section & auto-zoom camera BEFORE gliding the slider
+                win.SetLiveSliderValue(sliderId, actor, startVal, focusUi: true);
+                if (zoomOn && Enum.TryParse<LiveCamFocusMode>(camModeStr, true, out var cm))
+                    FocusLiveCamera(actorKey, cm, -1, camHint, null, 0.55f);
+
+                float dur = (liveOn || zoomOn) ? GetLiveGlideSec() : 0f;
+                float elapsed = 0f;
+                int guard = 0;
+                while (true)
+                {
+                    float rawT = dur > 0.001f ? Mathf.Clamp01(elapsed / dur) : 1f;
+                    float u = rawT * rawT * (3f - 2f * rawT);
+                    float v = Mathf.Lerp(startVal, targetVal, u);
+                    win.SetLiveSliderValue(sliderId, actor, v, focusUi: false);
+                    if (rawT >= 1f || ++guard > 150) break;
+                    yield return null;
+                    elapsed += Mathf.Min(Time.unscaledDeltaTime, 0.05f);
+                }
+                win.SetLiveSliderValue(sliderId, actor, targetVal, focusUi: true);
+
+                if (liveOn || zoomOn)
+                    yield return WaitForLiveShowcaseGlide(GetLivePostHoldSec());
+
+                SpatialWorldService.InvalidateCache();
+                onDone?.Invoke(new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "actorKey", actorKey },
+                    { "sliderId", sliderId },
+                    { "startValue", Math.Round(startVal, 3) },
+                    { "finalValue", Math.Round(targetVal, 3) },
+                    { "cameraFocus", camModeStr }
+                });
+                yield break;
+            }
+
+            // Button / toggle / drawer / tab / stepper command syntax: ui:<group>:<action>[:<arg1>...]
+            bool ok = win.ExecuteLiveUiCommand(trimmed, actor, out string status, out string cmdCamStr, out string cmdCamHint);
+            if (ok && zoomOn && !string.Equals(cmdCamStr, "None", StringComparison.OrdinalIgnoreCase) &&
+                Enum.TryParse<LiveCamFocusMode>(cmdCamStr, true, out var cmdCamMode))
+            {
+                FocusLiveCamera(actorKey, cmdCamMode, -1, cmdCamHint, null, 0.55f);
+            }
+
+            if (liveOn || zoomOn)
+                yield return WaitForLiveShowcaseGlide(GetLivePostHoldSec());
+
+            SpatialWorldService.InvalidateCache();
+            onDone?.Invoke(new Dictionary<string, object>
+            {
+                { "ok", ok },
+                { "actorKey", actorKey },
+                { "command", trimmed },
+                { "status", status },
+                { "cameraFocus", cmdCamStr }
             });
         }
     }

@@ -962,6 +962,23 @@ namespace HS2_Studio_MCP
             return ReadPoseAliveAutoZoomFlag();
         }
 
+        public static bool IsLiveSlowDemoPace()
+        {
+            if (Plugin.Ecosystem == null || !Plugin.Ecosystem.HasPoseAliveStudio)
+                return false;
+            return ReadPoseAliveSlowPaceFlag();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool ReadPoseAliveSlowPaceFlag()
+        {
+            try
+            {
+                return PoseAliveStudio.Plugin.Window != null && PoseAliveStudio.Plugin.Window.LiveSlowDemoPace;
+            }
+            catch { return false; }
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static bool ReadPoseAliveLiveUiFlag()
         {
@@ -1067,7 +1084,8 @@ namespace HS2_Studio_MCP
             _glideEndTarget = endTarget;
             _glideEndFov = Mathf.Clamp(endFov, 14f, 62f);
             _glideElapsed = 0f;
-            _glideDuration = Mathf.Max(0.05f, durationSec);
+            float effDur = IsLiveSlowDemoPace() ? Mathf.Max(durationSec, 0.65f) : durationSec;
+            _glideDuration = Mathf.Max(0.05f, effDur);
 
             // If camera is already right on target, skip unnecessary jitter
             if (Vector3.Distance(_glideStartPos, _glideEndPos) < 0.08f &&
