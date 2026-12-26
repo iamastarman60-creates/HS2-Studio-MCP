@@ -2685,7 +2685,10 @@ namespace HS2_Studio_MCP
                     yield return null;
                     elapsed += Mathf.Min(Time.unscaledDeltaTime, 0.05f);
                 }
-                win.SetLiveSliderValue(sliderId, actor, targetVal, focusUi: true);
+                bool setOk = win.SetLiveSliderValue(sliderId, actor, targetVal, focusUi: true);
+                float finalVal = win.TryGetLiveSliderMeta(sliderId, actor, out float clampedVal, out _, out _)
+                    ? clampedVal
+                    : targetVal;
 
                 if (liveOn || zoomOn)
                     yield return WaitForLiveShowcaseGlide(GetLivePostHoldSec());
@@ -2693,11 +2696,11 @@ namespace HS2_Studio_MCP
                 SpatialWorldService.InvalidateCache();
                 onDone?.Invoke(new Dictionary<string, object>
                 {
-                    { "ok", true },
+                    { "ok", setOk },
                     { "actorKey", actorKey },
                     { "sliderId", sliderId },
                     { "startValue", Math.Round(startVal, 3) },
-                    { "finalValue", Math.Round(targetVal, 3) },
+                    { "finalValue", Math.Round(finalVal, 3) },
                     { "cameraFocus", camModeStr }
                 });
                 yield break;
