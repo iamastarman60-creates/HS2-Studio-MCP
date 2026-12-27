@@ -360,12 +360,16 @@ namespace HS2_Studio_MCP
             {
                 if (isMale)
                 {
-                    if (!StudioReflect.InvokeFirst(studio, "AddMale", cardPath))
+                    bool invoked = StudioReflect.InvokeFirst(studio, "AddMale", cardPath);
+                    bool appeared = studio.dicObjectCtrl.Any(kv => !beforeKeys.Contains(kv.Key) && kv.Value is OCIChar);
+                    if (!invoked && !appeared)
                         StudioReflect.InvokeStatic(AccessTools.TypeByName("Studio.AddObjectMale"), "Add", cardPath);
                 }
                 else
                 {
-                    if (!StudioReflect.InvokeFirst(studio, "AddFemale", cardPath))
+                    bool invoked = StudioReflect.InvokeFirst(studio, "AddFemale", cardPath);
+                    bool appeared = studio.dicObjectCtrl.Any(kv => !beforeKeys.Contains(kv.Key) && kv.Value is OCIChar);
+                    if (!invoked && !appeared)
                         StudioReflect.InvokeStatic(AccessTools.TypeByName("Studio.AddObjectFemale"), "Add", cardPath);
                 }
             }
@@ -501,7 +505,11 @@ namespace HS2_Studio_MCP
             var beforeKeys = new HashSet<int>(studio.dicObjectCtrl.Keys);
             try
             {
-                if (!StudioReflect.InvokeFirst(studio, "AddItem", group, category, no))
+                // Fix: Studio.AddItem can create the item in dicObjectCtrl before throwing internally;
+                // only fall through to AddObjectItem.Add if NO new OCIItem appeared in dicObjectCtrl!
+                bool invoked = StudioReflect.InvokeFirst(studio, "AddItem", group, category, no);
+                bool appeared = studio.dicObjectCtrl.Any(kv => !beforeKeys.Contains(kv.Key) && kv.Value is OCIItem);
+                if (!invoked && !appeared)
                     StudioReflect.InvokeStatic(AccessTools.TypeByName("Studio.AddObjectItem"), "Add", group, category, no);
             }
             catch (Exception ex)
