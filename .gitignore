@@ -14,3 +14,6 @@ sheets*.py
 sign*.py
 cases*.txt
 notes*.txt
+.venv/
+__pycache__/
+*.pyc
