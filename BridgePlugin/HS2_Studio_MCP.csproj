@@ -4,7 +4,7 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>HS2_Studio_MCP</AssemblyName>
     <RootNamespace>HS2_Studio_MCP</RootNamespace>
-    <Version>0.5.0</Version>
+    <Version>1.0.2</Version>
     <Product>HS2 Studio MCP Director Bridge v0.5.0</Product>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <OutputPath>bin\$(Configuration)\</OutputPath>
