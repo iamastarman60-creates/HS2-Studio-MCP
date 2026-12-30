@@ -733,6 +733,9 @@ namespace HS2_Studio_MCP
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
                 return new Dictionary<string, object> { { "ok", false }, { "error", $"Scene file not found: '{filePath}'" } };
 
+            if (!importMode)
+                SpatialWorldService.InvalidateCache();
+
             bool ok = importMode
                 ? StudioReflect.InvokeFirst(studio, "ImportScene", filePath)
                 : (StudioReflect.InvokeFirst(studio, "LoadScene", filePath) ||

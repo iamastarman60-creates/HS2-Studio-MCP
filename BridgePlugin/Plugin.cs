@@ -5,6 +5,7 @@ using System.IO;
 using System.Net;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using BepInEx;
 using BepInEx.Logging;
 using KKAPI;
@@ -22,7 +23,7 @@ namespace HS2_Studio_MCP
     {
         public const string PluginGuid = "com.hs2.studio.mcp";
         public const string PluginName = "HS2 Studio MCP Director";
-        public const string PluginVersion = "0.5.5";
+        public const string PluginVersion = "1.0.2";
         public const int Port = 9895;
 
         internal static Plugin Instance { get; private set; }
@@ -32,6 +33,7 @@ namespace HS2_Studio_MCP
         private HttpListener _listener;
         private Thread _httpThread;
         private volatile bool _running;
+        private int _heavyOpInFlight;
         private readonly ConcurrentQueue<Action> _mainQueue = new ConcurrentQueue<Action>();
 
         private void Awake()
@@ -120,6 +122,7 @@ namespace HS2_Studio_MCP
 
         private void HandleContext(HttpListenerContext ctx)
         {
+            bool heavySlotAcquired = false;
             try
             {
                 string path = (ctx.Request.Url?.AbsolutePath ?? "/").TrimEnd('/');
@@ -157,15 +160,36 @@ namespace HS2_Studio_MCP
                     ctx.Response.ContentType = "image/png";
                     ctx.Response.ContentLength64 = png.Length;
                     ctx.Response.OutputStream.Write(png, 0, png.Length);
-                    ctx.Response.Close();
+                    return;
+                }
+
+                // Single-flight heavy scene/map load endpoints
+                if (path == "/scene/load")
+                {
+                    if (Interlocked.CompareExchange(ref _heavyOpInFlight, 1, 0) != 0)
+                    {
+                        WriteJson(ctx.Response, 409, new Dictionary<string, object> { { "ok", false }, { "error", "Another scene or map load is already in progress. Please wait for it to finish." } });
+                        return;
+                    }
+                    heavySlotAcquired = true;
+                    string filePath = StudioReflect.GetString(body, "filePath", "");
+                    bool importMode = StudioReflect.GetBool(body, "importMode", false);
+                    var loadRes = RunOnMain(() => SceneAssemblerService.LoadScene(filePath, importMode), 90000);
+                    WriteJson(ctx.Response, 200, loadRes);
                     return;
                 }
 
                 // Async map-load coroutine endpoint
                 if (path == "/map/load")
                 {
+                    if (Interlocked.CompareExchange(ref _heavyOpInFlight, 1, 0) != 0)
+                    {
+                        WriteJson(ctx.Response, 409, new Dictionary<string, object> { { "ok", false }, { "error", "Another scene or map load is already in progress. Please wait for it to finish." } });
+                        return;
+                    }
+                    heavySlotAcquired = true;
                     int mapNo = StudioReflect.GetInt(body, "mapNo", -1);
-                    var mapRes = RunOnMainCoroutine<Dictionary<string, object>>(cb => SceneAssemblerService.LoadMapCoroutine(mapNo, cb), 15000);
+                    var mapRes = RunOnMainCoroutine<Dictionary<string, object>>(cb => SceneAssemblerService.LoadMapCoroutine(mapNo, cb), 30000);
                     WriteJson(ctx.Response, 200, mapRes ?? new Dictionary<string, object> { { "ok", false }, { "error", "Map load timed out." } });
                     return;
                 }
@@ -275,6 +299,18 @@ namespace HS2_Studio_MCP
                 var result = RunOnMain(() => DispatchRoute(path, query, body), 20000);
                 WriteJson(ctx.Response, 200, result);
             }
+            catch (TimeoutException tex)
+            {
+                try
+                {
+                    WriteJson(ctx.Response, 504, new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "error", tex.Message }
+                    });
+                }
+                catch { }
+            }
             catch (Exception ex)
             {
                 try
@@ -286,6 +322,12 @@ namespace HS2_Studio_MCP
                     });
                 }
                 catch { }
+            }
+            finally
+            {
+                if (heavySlotAcquired)
+                    Volatile.Write(ref _heavyOpInFlight, 0);
+                try { ctx?.Response?.Close(); } catch { }
             }
         }
 
@@ -483,60 +525,80 @@ namespace HS2_Studio_MCP
 
         private T RunOnMain<T>(Func<T> func, int timeoutMs)
         {
-            T result = default;
-            Exception err = null;
-            using (var ev = new ManualResetEventSlim(false))
+            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int cancelled = 0;
+            _mainQueue.Enqueue(() =>
             {
-                _mainQueue.Enqueue(() =>
+                if (Volatile.Read(ref cancelled) != 0)
                 {
-                    try { result = func(); }
-                    catch (Exception ex) { err = ex; }
-                    finally { ev.Set(); }
-                });
-                if (!ev.Wait(timeoutMs))
-                    throw new TimeoutException("Main-thread Studio operation timed out.");
+                    tcs.TrySetCanceled();
+                    return;
+                }
+                try
+                {
+                    T val = func();
+                    if (Volatile.Read(ref cancelled) == 0)
+                        tcs.TrySetResult(val);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            });
+            if (!tcs.Task.Wait(timeoutMs))
+            {
+                Volatile.Write(ref cancelled, 1);
+                throw new TimeoutException($"Main-thread Studio operation timed out after {timeoutMs} ms.");
             }
-            if (err != null) throw err;
-            return result;
+            return tcs.Task.GetAwaiter().GetResult();
         }
 
         private T RunOnMainCoroutine<T>(Func<Action<T>, System.Collections.IEnumerator> starter, int timeoutMs)
         {
-            T result = default;
-            Exception err = null;
-            using (var ev = new ManualResetEventSlim(false))
+            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int cancelled = 0;
+            _mainQueue.Enqueue(() =>
             {
-                _mainQueue.Enqueue(() =>
+                if (Volatile.Read(ref cancelled) != 0)
                 {
-                    try
+                    tcs.TrySetCanceled();
+                    return;
+                }
+                try
+                {
+                    StartCoroutine(starter(val =>
                     {
-                        StartCoroutine(starter(val =>
-                        {
-                            result = val;
-                            ev.Set();
-                        }));
-                    }
-                    catch (Exception ex)
-                    {
-                        err = ex;
-                        ev.Set();
-                    }
-                });
-                if (!ev.Wait(timeoutMs))
-                    throw new TimeoutException("Studio coroutine timed out.");
+                        if (Volatile.Read(ref cancelled) == 0)
+                            tcs.TrySetResult(val);
+                    }));
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            });
+            if (!tcs.Task.Wait(timeoutMs))
+            {
+                Volatile.Write(ref cancelled, 1);
+                throw new TimeoutException($"Studio coroutine timed out after {timeoutMs} ms.");
             }
-            if (err != null) throw err;
-            return result;
+            return tcs.Task.GetAwaiter().GetResult();
         }
 
         private static void WriteJson(HttpListenerResponse resp, int status, object payload)
         {
             byte[] data = Encoding.UTF8.GetBytes(MiniJson.Serialize(payload));
-            resp.StatusCode = status;
-            resp.ContentType = "application/json; charset=utf-8";
-            resp.ContentLength64 = data.Length;
-            resp.OutputStream.Write(data, 0, data.Length);
-            resp.Close();
+            try
+            {
+                resp.StatusCode = status;
+                resp.ContentType = "application/json; charset=utf-8";
+                resp.ContentLength64 = data.Length;
+                resp.OutputStream.Write(data, 0, data.Length);
+            }
+            finally
+            {
+                try { resp.Close(); } catch { }
+            }
         }
 
         private static string GetQ(Dictionary<string, string> q, string k, string def) =>

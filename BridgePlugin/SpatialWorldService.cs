@@ -80,6 +80,8 @@ namespace HS2_Studio_MCP
 
         public static void InvalidateCache()
         {
+            CachedSurfaces.Clear();
+            CachedSurfaces.TrimExcess();
             _cacheDirty = true;
         }
 

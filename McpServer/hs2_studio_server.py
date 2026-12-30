@@ -28,6 +28,35 @@ WORK_DIR.mkdir(parents=True, exist_ok=True)
 mcp = FastMCP("HS2-Studio-MCP")
 
 
+def _prune_work_dir(prefix: str, keep: int = 20) -> None:
+    try:
+        files = sorted(
+            WORK_DIR.glob(f"{prefix}*.jpg"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in files[keep:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _parse_http_error(exc: urllib.error.HTTPError) -> dict[str, Any]:
+    raw = ""
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed.get("error"):
+            return {"ok": False, "status": exc.code, "error": f"HTTP {exc.code}: {parsed['error']}"}
+    except Exception:
+        pass
+    msg = raw.strip() or exc.reason
+    return {"ok": False, "status": exc.code, "error": f"HTTP {exc.code}: {msg}"}
+
+
 def _get_json(path: str, params: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
     url = BRIDGE_URL + path
     if params:
@@ -36,6 +65,8 @@ def _get_json(path: str, params: dict[str, Any] | None = None, timeout: float = 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return _parse_http_error(exc)
     except urllib.error.URLError as exc:
         return {"ok": False, "error": f"Studio bridge unreachable at {BRIDGE_URL}: {exc}"}
     except Exception as exc:
@@ -49,6 +80,8 @@ def _post_json(path: str, payload: dict[str, Any], timeout: float = 30.0) -> dic
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return _parse_http_error(exc)
     except urllib.error.URLError as exc:
         return {"ok": False, "error": f"Studio bridge unreachable at {BRIDGE_URL}: {exc}"}
     except Exception as exc:
@@ -218,7 +251,7 @@ def studio_save_scene(file_path: str = "") -> dict[str, Any]:
 @mcp.tool()
 def studio_load_scene(file_path: str, import_mode: bool = False) -> dict[str, Any]:
     """Load (or import if import_mode=True) a Studio .png scene card."""
-    return _post_json("/scene/load", {"filePath": file_path, "importMode": import_mode})
+    return _post_json("/scene/load", {"filePath": file_path, "importMode": import_mode}, timeout=95.0)
 
 
 # =============================================================================
@@ -336,6 +369,7 @@ def studio_capture_view(hide_ui: bool = True, include_floorplan: bool = True) ->
 
     ts = int(time.time())
     (WORK_DIR / f"director_view_{ts}.jpg").write_bytes(jpg_bytes)
+    _prune_work_dir("director_view_", keep=20)
     return McpImage(data=jpg_bytes, format="jpeg")
 
 
@@ -891,6 +925,7 @@ def studio_capture_storyboard_strip(
     jpg = build_storyboard_contact_sheet_jpeg(resp.get("frames") or [], title=title, panel_width=560)
     ts = int(time.time())
     (WORK_DIR / f"storyboard_strip_{ts}.jpg").write_bytes(jpg)
+    _prune_work_dir("storyboard_strip_", keep=20)
     return McpImage(data=jpg, format="jpeg")
 
 
